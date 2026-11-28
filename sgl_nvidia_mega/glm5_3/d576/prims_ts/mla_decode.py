@@ -3139,7 +3139,7 @@ class BatchSparseMLADecodePagedTSWrapper:
         """
         if kv_cache_format == "nvfp4.fp8rope" and max_topk < 512:
             # Capacity <= 256 selects a different, much slower profile branch
-            # (L128 on VR200: 14.5 vs 9.6 us); plan the full row capacity.
+            # (L128: 14.5 vs 9.6 us); plan the full row capacity.
             raise ValueError(
                 "nvfp4.fp8rope requires max_topk >= 512: smaller capacities "
                 "select a much slower kernel profile; plan the full top-k "

@@ -245,7 +245,7 @@ class MlaConfig(Nvfp4KVConfig):
     # Load the first KV tile's sparse indices at entry beside the row lengths,
     # assuming capacity-long rows; the loader masks them (MEGA_D576_IDXPREFETCH).
     sparse_index_prefetch: bool = False
-    # Stream-K (MEGA_D576_STREAMK): one wave of at most stream_k_max_ctas CTAs
+    # Stream-K (MEGA_D576_SK3): one wave of at most stream_k_max_ctas CTAs
     # splits rows x stream_k_tiles_per_row planned KV tiles evenly; split rows
     # merge their partials in the last finishing CTA (see TmemCorrResource).
     stream_k: bool = False

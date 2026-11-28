@@ -2063,6 +2063,11 @@ def create_single_kv_pipe_mma_task(
                         producer_label=pv_loop,
                         **pv_kwargs,
                     )
+            # Stream-K: every QK of this work tile is issued, so the commit-based
+            # release lets the next segment's Q staging overlap the tail PV.
+            early_q_release = cfg.stream_k and not cfg.q_tmem_mma_copy
+            if early_q_release:
+                smem_q.release()
             pv_mma(
                 smem_kv,
                 p_resource,
@@ -2074,7 +2079,7 @@ def create_single_kv_pipe_mma_task(
                 producer_label=pv_tail,
                 **pv_kwargs,
             )
-            if not cfg.q_tmem_mma_copy:
+            if not cfg.q_tmem_mma_copy and not early_q_release:
                 smem_q.release()
 
     schedule_result = (

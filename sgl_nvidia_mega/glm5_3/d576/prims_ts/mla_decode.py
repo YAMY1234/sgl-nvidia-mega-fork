@@ -83,9 +83,9 @@ _PDL_LOGGED = False
 _OSTORE = __import__("os").environ.get("MEGA_D576_OSTORE", "")
 if _OSTORE not in ("", "0", "smem", "tma"):
     raise ValueError(f"MEGA_D576_OSTORE must be smem or tma, got {_OSTORE!r}")
-# MEGA_D576_STREAMK=1: D576 H64 1CTA plans run one stream-K wave (see
+# MEGA_D576_SK3=1: D576 H64 1CTA plans run one stream-K wave (see
 # MlaConfig.stream_k) instead of the per-row persistent or split+reducer grid.
-_STREAMK = __import__("os").environ.get("MEGA_D576_STREAMK", "0") == "1"
+_STREAMK = __import__("os").environ.get("MEGA_D576_SK3", "0") == "1"
 # MEGA_D576_SK_MIN_TILES=k: at most rows x tiles / k CTAs (fewer, longer shares).
 _STREAMK_MIN_TILES = int(__import__("os").environ.get("MEGA_D576_SK_MIN_TILES", "1"))
 _MLA_QUERY_DIM = _MLA_LATENT_DIM + _MLA_ROPE_DIM

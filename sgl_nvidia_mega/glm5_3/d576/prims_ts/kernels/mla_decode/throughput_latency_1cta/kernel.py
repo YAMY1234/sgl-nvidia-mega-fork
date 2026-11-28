@@ -115,6 +115,10 @@ from ..helpers.tile import (
     runtime_split_pruning_is_profitable,
     runtime_split_tile_is_active,
     runtime_work_tile_is_active,
+    stream_k_cta_units,
+    stream_k_row_segment,
+    sk_trace,
+    sk_trace_value,
 )
 from ..parallel_reduction_topology import (
     choose_q64_parallel_reducer_cluster_size,
@@ -320,6 +324,44 @@ class ThroughputLatencyMlaStaticWorkQueue(WorkQueue):
         return self._work_tile_from_linear(next_linear_idx)
 
 
+class ThroughputLatencyMlaStreamKWorkQueue(ThroughputLatencyMlaStaticWorkQueue):
+    """Stream-K queue: each CTA walks the rows of its contiguous tile share.
+
+    Work tiles keep the persistent (0, 0, row) shape; the KV segment of the
+    row comes from the CTA's share (stream_k_row_segment in get_domain).
+    """
+
+    @cute.jit
+    def skip_work_tile_if(self, work_tile: WorkTileInfo):
+        """Skip a row whose share in this CTA lies past its valid tiles."""
+        _, _, row = work_tile.tile_idx
+        begin, end, _ = stream_k_row_segment(
+            self.cfg, self.cache_seqs, self.batch_size, Int32(row)
+        )
+        return begin >= end
+
+    @cute.jit
+    def _make_initial_work_tile(self) -> WorkTileInfo:
+        lo, hi = stream_k_cta_units(self.cfg, self.batch_size)
+        return WorkTileInfo(
+            (Int32(0), Int32(0), lo // Int32(self.cfg.stream_k_tiles_per_row)),
+            lo < hi,
+        )
+
+    @cute.jit
+    def _get_and_advance_work_tile_impl(
+        self,
+        stage_info,
+    ) -> WorkTileInfo:
+        _, _, row = stage_info.work_tile.tile_idx
+        next_row = Int32(row) + Int32(1)
+        _, hi = stream_k_cta_units(self.cfg, self.batch_size)
+        return WorkTileInfo(
+            (Int32(0), Int32(0), next_row),
+            next_row * Int32(self.cfg.stream_k_tiles_per_row) < hi,
+        )
+
+
 @dataclass(kw_only=True)
 class ThroughputLatencyMlaClcWorkQueue(WorkQueue):
     """CLC work queue shim for throughput-latency 1CTA captured schedules."""
@@ -409,7 +451,12 @@ def _make_static_work_queue(
     name: str,
 ):
     """Create the static persistent work queue shared by both 1CTA variants."""
-    return ThroughputLatencyMlaStaticWorkQueue(
+    queue_class = (
+        ThroughputLatencyMlaStreamKWorkQueue
+        if cfg.stream_k
+        else ThroughputLatencyMlaStaticWorkQueue
+    )
+    return queue_class(
         tile_scheduler_config=TileSchedulerConfig.create_static_persistent_tile_scheduler_params(
             tile_scheduler_params=tile_sched_params,
         ),
@@ -1896,6 +1943,12 @@ def _make_single_kv_pipe_task_graph(
         SmemAllocation("ll_mla_q64_tmem_ptr_i32", dtype=Int32, alignment=4)
     )
     smem_allocator.compute_layout()
+    if cfg.stream_k:
+        # The in-place merge stages two peers' 16 KB slices plus a 4 KB output
+        # tile per correction warp in the drained K/V buffers.
+        if smem_kv._alloc.size_bytes < 4 * (2 * 16384 + 4096):
+            raise ValueError("stream-K merge needs 144 KB of K/V SMEM")
+        corr.sk_merge_smem_offset = smem_kv._alloc.offset
 
     tmem_allocator = TmemAllocator()
     tmem_allocator.add_resource(tmem_s)
@@ -2032,6 +2085,10 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
         self.pdl_late_wait = False
         self.sparse_index_prefetch = False
         self.ws_output_store = ""
+        self.stream_k = False
+        self.stream_k_tiles_per_row = 0
+        self.stream_k_max_ctas = 0
+        self.stream_k_min_tiles = 1
 
         cfg = self._make_config()
         # Parallel standalone reduction requires a fixed split profile and a
@@ -2254,6 +2311,17 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                 __import__("logging").getLogger(__name__).info(
                     "MEGA_D576_OSTORE engaged mode=%s", self.ws_output_store
                 )
+        if self.stream_k:
+            cfg = dataclass_replace(
+                cfg,
+                stream_k=True,
+                stream_k_tiles_per_row=self.stream_k_tiles_per_row,
+                stream_k_max_ctas=self.stream_k_max_ctas,
+                stream_k_min_tiles=self.stream_k_min_tiles,
+                stream_k_spin_polls=int(
+                    __import__("os").environ.get("MEGA_D576_SK_SPIN", "32")
+                ),
+            )
         if self.split_kv_capacity is not None and cfg.use_multi_ctas_kv == 1:
             cfg = dataclass_replace(cfg, num_ctas_per_seq_kv=self.split_kv_capacity)
         if not self.fixed_seqlen:
@@ -2789,6 +2857,21 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
                 tile_sched_params,
                 self.max_active_clusters,
             )
+            if cutlass.const_expr(cfg.stream_k):
+                # One wave; each CTA takes a contiguous share of the tiles.
+                grid = (
+                    1,
+                    1,
+                    cute.math.max(
+                        cute.math.min(
+                            Int32(cfg.stream_k_max_ctas),
+                            batch_size
+                            * Int32(cfg.stream_k_tiles_per_row)
+                            // Int32(cfg.stream_k_min_tiles),
+                        ),
+                        Int32(1),
+                    ),
+                )
         else:
             launch_splits = Int32(cfg.num_ctas_per_seq_kv)
             if cutlass.const_expr(self.runtime_split_kv and use_gmem_reduction):
@@ -2855,6 +2938,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
             kv_producer_args=kv_producer_args,
             tma_desc_o=tma_desc_o,
             cp_rank=cp_rank,
+            sk_workspace=workspace if cutlass.const_expr(cfg.stream_k) else None,
         ).launch(
             grid=grid,
             block=[cfg.threads_per_cta, 1, 1],
@@ -2990,6 +3074,7 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
         kv_producer_args=None,
         tma_desc_o: cutlass.GridConstant[cuda.TensorMap] = None,
         cp_rank: Int32 = 0,
+        sk_workspace: cute.Tensor = None,
     ):
         """Execute one flat-Q, batch, KV-split, and V head-dimension tile."""
         cfg = self.runtime_config(max_q_len)
@@ -3256,6 +3341,10 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
             kv_producer=self.kv_producer,
             kv_producer_args=kv_producer_args,
         )
+        if cutlass.const_expr(cfg.stream_k):
+            if cutlass.const_expr(sk_workspace is None or not cfg.single_kv_pipe):
+                raise ValueError("stream-K needs the single-pipe graph and workspace")
+            cluster_corr_resource.sk_workspace = sk_workspace
         if cutlass.const_expr(has_runtime_activity_guard and not late_wait):
             # Initialize resource containers outside runtime control flow; only
             # task bodies skip inactive Q tiles and pruned KV splits.
@@ -3280,6 +3369,20 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
             )
             cluster_corr_resource.create_cluster_function_variables(resource_context)
 
+        sk_list = None
+        if cutlass.const_expr(cfg.stream_k):
+            if cute.arch.thread_idx()[0] == Int32(0):
+                sk_trace(cfg, sk_workspace, 7)
+            sk_list = cutlass.Array(
+                smem_allocator.smem_base.data_ptr()
+                + cluster_corr_resource._sk_list_alloc.offset,
+                dtype=Int32,
+                shape=(8,),
+                addrspace=3,
+            )
+            if cute.arch.thread_idx()[0] == Int32(0):
+                sk_list[0] = Int32(0)
+                sk_list[6] = Int32(0)
         prims.fence_mbarrier_init()
         if cutlass.const_expr(cfg.use_cluster_reduction == 1):
             prims.barrier_cluster_arrive_relaxed()
@@ -3383,6 +3486,10 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
             barrier_id=TMEM_LIFECYCLE_BARRIER_ID,
             thread_count=cfg.threads_per_cta,
         )
+        if cutlass.const_expr(cfg.stream_k):
+            if cute.arch.thread_idx()[0] == Int32(0):
+                # Debug: late (last-arrival) merges of this CTA.
+                sk_trace_value(cfg, sk_workspace, 4, sk_list[0])
 
         if warp_idx == Int32(cfg.mma_warp_idx):
             tmem_arr_for_dealloc = prims.make_tmem_ptr(

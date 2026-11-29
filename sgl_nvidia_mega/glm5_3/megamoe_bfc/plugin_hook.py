@@ -55,8 +55,8 @@ def settings() -> tuple[str, int, bool, bool] | None:
     )
 
 
-def hook(original, sm107_variant, top_k, *args, **kwargs):
-    result = original(sm107_variant, top_k, *args, **kwargs)
+def hook(original, variant, top_k, *args, **kwargs):
+    result = original(variant, top_k, *args, **kwargs)
     mode, poll_ns, debug, proxy_fence = settings()
     from sglang.srt.environ import envs
 
@@ -67,7 +67,7 @@ def hook(original, sm107_variant, top_k, *args, **kwargs):
         raise RuntimeError(f"{ENV} replaces {', '.join(on)}; unset them")
     import flashinfer
 
-    reason = flashinfer_megamoe._sm107_dispatch_options_unsupported_reason(sm107_variant, top_k, flashinfer.__version__)
+    reason = flashinfer_megamoe._sm107_dispatch_options_unsupported_reason(variant, top_k, flashinfer.__version__)
     if reason is not None:
         raise RuntimeError(f"{ENV}={os.environ[ENV]} cannot run: {reason}")
     from sgl_nvidia_mega.glm5_3.megamoe_bfc import kernel

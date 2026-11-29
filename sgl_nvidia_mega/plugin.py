@@ -65,6 +65,10 @@ def register() -> None:
     from sgl_nvidia_mega.glm5_3.d576 import plugin_hook as d576_hook
 
     d576_hook.register()
+    # MegaMoE barrier-free count exchange: opt-in (MEGA_MOE_BFC), independent of the megakernel flag.
+    from sgl_nvidia_mega.glm5_3.megamoe_bfc import plugin_hook as megamoe_bfc_hook
+
+    megamoe_bfc_hook.register()
     try:
         import sglang.kernels.plugin_kernels.nvidia.spec as megakernels
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389

@@ -6,7 +6,9 @@ MEGA_MOE_BFC=1 sends counts and routes without waiting for any peer; MEGA_MOE_BF
 replaces the size exchange (routes still placed by the push CTAs). It supersedes SGLang's
 tagged dispatch and per-CTA push layout options and keeps its single tail barrier option.
 MEGA_MOE_BFC_POLL_NS sets the poll backoff (default 32); MEGA_MOE_BFC_DEBUG=1 bounds every
-poll and traps with a printout. Every EP rank must use the same values.
+poll and traps with a printout; MEGA_MOE_BFC_PROXY_FENCE=0 (timing control only) drops the
+async-proxy fence before each pull, as the stock and tagged dispatch pulls have none. Every EP rank
+must use the same values.
 """
 from __future__ import annotations
 
@@ -39,18 +41,23 @@ SUPERSEDED = (
 )
 
 
-def settings() -> tuple[str, int, bool] | None:
+def settings() -> tuple[str, int, bool, bool] | None:
     value = os.environ.get(ENV, "")
     if value in ("", "0"):
         return None
     if value not in MODES:
         raise ValueError(f"{ENV} must be 0, 1 or counts, got {value!r}")
-    return MODES[value], int(os.environ.get("MEGA_MOE_BFC_POLL_NS", "32")), os.environ.get("MEGA_MOE_BFC_DEBUG") == "1"
+    return (
+        MODES[value],
+        int(os.environ.get("MEGA_MOE_BFC_POLL_NS", "32")),
+        os.environ.get("MEGA_MOE_BFC_DEBUG") == "1",
+        os.environ.get("MEGA_MOE_BFC_PROXY_FENCE", "1") != "0",
+    )
 
 
 def hook(original, sm107_variant, top_k, *args, **kwargs):
     result = original(sm107_variant, top_k, *args, **kwargs)
-    mode, poll_ns, debug = settings()
+    mode, poll_ns, debug, proxy_fence = settings()
     from sglang.srt.environ import envs
 
     flashinfer_megamoe = importlib.import_module("sglang.srt.layers.moe.flashinfer_megamoe")
@@ -65,8 +72,8 @@ def hook(original, sm107_variant, top_k, *args, **kwargs):
         raise RuntimeError(f"{ENV}={os.environ[ENV]} cannot run: {reason}")
     from sgl_nvidia_mega.glm5_3.megamoe_bfc import kernel
 
-    kernel.install(mode, poll_ns, debug)
-    logger.info("%s engaged mode=%s poll_ns=%d debug=%s", ENV, mode, poll_ns, debug)
+    kernel.install(mode, poll_ns, debug, proxy_fence)
+    logger.info("%s engaged mode=%s poll_ns=%d debug=%s proxy_fence=%s", ENV, mode, poll_ns, debug, proxy_fence)
     return result
 
 

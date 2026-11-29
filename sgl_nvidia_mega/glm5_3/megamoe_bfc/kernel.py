@@ -82,6 +82,7 @@ _DEBUG_SPIN_LIMIT = 1 << 28
 _mode = None  # "full" or "counts"
 _poll_ns = 32
 _debug = False
+_proxy_fence = True
 _inner_reset_tail = None
 _logged = set()
 
@@ -626,7 +627,7 @@ def _token_in(self, smem_workspace, smem_base: cute.Pointer) -> None:
     _check_main(self)
     _log_once(
         ("token_in", _mode, self.world_size),
-        f"MEGA_MOE_BFC token-in: mode={_mode} poll_ns={_poll_ns} debug={_debug} "
+        f"MEGA_MOE_BFC token-in: mode={_mode} poll_ns={_poll_ns} debug={_debug} proxy_fence={_proxy_fence} "
         f"(EP size {self.world_size}, {self.max_tokens_per_rank} tokens per rank).",
     )
     transfer_warp_idx = self._transfer_warp_idx
@@ -771,7 +772,8 @@ def _token_in(self, smem_workspace, smem_base: cute.Pointer) -> None:
 
             with cute.arch.elect_one():
                 # The tag was read by the generic proxy; the payload is read by TMA (async proxy).
-                _fence_proxy_async_global()
+                if cutlass.const_expr(_proxy_fence):
+                    _fence_proxy_async_global()
                 cute.arch.mbarrier_arrive_and_expect_tx(warp_mbarrier, Int32(activation_bytes + activation_sf_bytes))
                 tma_load_1d(
                     warp_activation_stage.iterator,
@@ -867,17 +869,18 @@ def pinned_sha256() -> dict:
     return out
 
 
-def install(mode: str, poll_ns: int, debug: bool) -> None:
+def install(mode: str, poll_ns: int, debug: bool, proxy_fence: bool = True) -> None:
     """Patch the kernel classes once per process; after every other option, since it wraps the installed tail."""
-    global _mode, _poll_ns, _debug, _inner_reset_tail
+    global _mode, _poll_ns, _debug, _proxy_fence, _inner_reset_tail
+    want = (mode, poll_ns, debug, proxy_fence)
     if _mode is not None:
-        if (_mode, _poll_ns, _debug) != (mode, poll_ns, debug):
-            raise RuntimeError(f"MEGA_MOE_BFC is installed as {(_mode, _poll_ns, _debug)}, not {(mode, poll_ns, debug)}")
+        if (_mode, _poll_ns, _debug, _proxy_fence) != want:
+            raise RuntimeError(f"MEGA_MOE_BFC is installed as {(_mode, _poll_ns, _debug, _proxy_fence)}, not {want}")
         return
     found = pinned_sha256()
     if found != PINNED_SHA256:
         raise RuntimeError(f"MEGA_MOE_BFC is written against FlashInfer 0.7.3's kernel files {PINNED_SHA256}; found {found}")
-    _mode, _poll_ns, _debug = mode, poll_ns, debug
+    _mode, _poll_ns, _debug, _proxy_fence = want
     _inner_reset_tail = TokenCommNonDeterministic.reset_tail
     _MetadataPushRouter._register_router_workspace = _register_router_workspace
     _MetadataPushRouter._router_single_cta = _router_single_cta

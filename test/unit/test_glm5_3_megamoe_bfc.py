@@ -116,7 +116,7 @@ def test_off_by_default(monkeypatch):
 def test_settings(monkeypatch):
     monkeypatch.setenv("MEGA_MOE_BFC", "counts")
     monkeypatch.setenv("MEGA_MOE_BFC_POLL_NS", "256")
-    assert plugin_hook.settings() == ("counts", 256, False)
+    assert plugin_hook.settings() == ("counts", 256, False, True)
     monkeypatch.setenv("MEGA_MOE_BFC", "yes")
     with pytest.raises(ValueError):
         plugin_hook.settings()

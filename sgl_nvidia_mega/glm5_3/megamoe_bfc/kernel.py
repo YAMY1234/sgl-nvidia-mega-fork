@@ -149,12 +149,13 @@ def _check(component) -> None:
         )
     if (
         component.world_size > 32
-        or component.experts_per_rank % 2 != 0
+        or component.experts_per_rank % (component.router_warps_per_cta if _mode == "full" else 2) != 0
         or component.max_tokens_per_rank >= _TOKEN_LIMIT
         or component.topk >= _FIELD8_LIMIT
     ):
         raise ValueError(
-            "MEGA_MOE_BFC needs at most 32 ranks, an even expert count per rank, fewer than "
+            "MEGA_MOE_BFC needs at most 32 ranks, an expert count per rank that is even (counts mode) or a multiple "
+            "of the router's 16 experts per CTA (full mode), fewer than "
             f"{_TOKEN_LIMIT} tokens per rank and fewer than {_FIELD8_LIMIT} top-k slots, got "
             f"{component.world_size}, {component.experts_per_rank}, "
             f"{component.max_tokens_per_rank} and {component.topk}."
@@ -331,7 +332,8 @@ def _register_smem_regions(self, workspace) -> None:
 
 @cute.jit
 def _send_counts(self, histogram: cute.Tensor, tag: Int32) -> None:
-    # Thread i sends count word (destination, k); zero counts too, so every word carries this launch's tag.
+    # Counts mode: thread i sends count word (destination, k) of this rank's whole row; zero counts too,
+    # so every word carries this launch's tag.
     block_thread_count = self.router_warps_per_cta * 32
     row_words = _count_row_words(self)
     counts_address = self._device_workspace.ptr(_COUNTS).toint()
@@ -343,8 +345,6 @@ def _send_counts(self, histogram: cute.Tensor, tag: Int32) -> None:
             destination_rank = word_idx // Int32(row_words)
             k = word_idx % Int32(row_words)
             expert = Int32(2) * k
-            if cutlass.const_expr(_mode == "full"):
-                expert = destination_rank * Int32(self.experts_per_rank) + Int32(2) * k
             low = histogram[expert] | (histogram[expert + Int32(1)] << Int32(16))
             peer_offset = self._peer_rank_ptr_mapper.map(Int64(0), destination_rank, Int64(0))
             _st_relaxed_sys_b64(
@@ -353,38 +353,74 @@ def _send_counts(self, histogram: cute.Tensor, tag: Int32) -> None:
 
 
 @cute.jit
-def _send_rows(self, expert_registers, within_expert_indices, score_registers, tag: Int32, topk_index_type) -> None:
-    """Full mode: every valid route straight to its destination slot [src][local expert][within index]."""
+def _send_expert_block(self, topk_indices, topk_scores, smem_base: cute.Pointer) -> None:
+    """Full mode: CTA c sends the counts and routes of global experts [16c, 16c + 16), all to one rank.
+
+    Every CTA reads all routes and numbers its own experts' routes with shared atomics; a route's
+    slot is [src][local expert][that number]. No CTA waits for another CTA or for a peer.
+    """
+    block_thread_count = self.router_warps_per_cta * 32
+    experts_per_cta = self.router_warps_per_cta
     experts = self.experts_per_rank
     local_rank = Int32(self._router_local_rank)
-    rows_address = self._device_workspace.ptr(_ROWS).toint()
+    tag = _tag(self._device_workspace)
+    # After the epoch read: each later tagged store of this thread is a release pattern
+    # covering the payload rows earlier kernels wrote.
+    cute.arch.fence_acq_rel_sys()
+    first_expert = self._router_linear_cta_idx * Int32(experts_per_cta)
+    destination_rank = first_expert // Int32(experts)
+    peer_offset = self._peer_rank_ptr_mapper.map(Int64(0), destination_rank, Int64(0))
+    rows_address = self._device_workspace.ptr(_ROWS).toint() + peer_offset
     if cutlass.const_expr(self.apply_topk_at_fc1):
-        scores_address = self._device_workspace.ptr(_ROW_SCORES).toint()
-    for register_idx in cutlass.range_constexpr(cute.size(expert_registers)):
-        expert = expert_registers[register_idx]
-        if expert != Int32(self.expert_count_padded):
-            if cutlass.const_expr(_debug):
-                # Slots hold max_tokens_per_rank routes per (source, expert): top-k ids must be unique per token.
-                if within_expert_indices[register_idx] >= Int32(self.max_tokens_per_rank):
-                    cute.printf("MEGA_MOE_BFC slot overflow: expert {} index {}", expert, within_expert_indices[register_idx])
-                    _trap()
-            token_idx, topk_slot = self._router_value_coordinate(register_idx, topk_index_type)
-            destination_rank = expert // Int32(experts)
-            local_expert = expert - destination_rank * Int32(experts)
-            peer_offset = self._peer_rank_ptr_mapper.map(Int64(0), destination_rank, Int64(0))
-            slot_offset = (
-                Int64(local_rank * Int32(experts) + local_expert) * Int64(self.max_tokens_per_rank)
-                + Int64(within_expert_indices[register_idx])
-            ) * Int64(8)
-            _st_relaxed_sys_b64(
-                rows_address + peer_offset + slot_offset,
-                _tagged_word(tag, _metadata_low(token_idx, topk_slot, local_rank)),
-            )
-            if cutlass.const_expr(self.apply_topk_at_fc1):
-                _st_relaxed_sys_b64(
-                    scores_address + peer_offset + slot_offset,
-                    _tagged_word(tag, _float_bits(score_registers[register_idx])),
+        scores_address = self._device_workspace.ptr(_ROW_SCORES).toint() + peer_offset
+        scores_flat = cute.make_tensor(topk_scores.iterator, cute.make_layout((self.max_tokens_per_rank * self.topk,)))
+    histogram = self._router_smem_workspace.tensor(self.router_data_histogram_region, smem_base)
+    if self._router_thread_idx < Int32(experts_per_cta):
+        histogram[self._router_thread_idx] = Int32(0)
+    cute.arch.sync_threads()
+
+    iket.range_push("router.bfc_rows")
+    route_total = self.max_tokens_per_rank * self.topk
+    topk_flat = cute.make_tensor(topk_indices.iterator, cute.make_layout((route_total,)))
+    for route_round in cutlass.range_constexpr(ceil_div(route_total, block_thread_count)):
+        route = Int32(route_round * block_thread_count) + self._router_thread_idx
+        if route < Int32(route_total):
+            expert = Int32(topk_flat[route])
+            if (expert >= first_expert) & (expert < first_expert + Int32(experts_per_cta)) & (
+                expert < Int32(self.expert_count)
+            ):
+                slot = Int32(
+                    cute.arch.atomic_add(histogram.iterator + (expert - first_expert), Int32(1), sem="relaxed", scope="cta")
                 )
+                if cutlass.const_expr(_debug):
+                    # Slots hold max_tokens_per_rank routes per (source, expert): top-k ids must be unique per token.
+                    if slot >= Int32(self.max_tokens_per_rank):
+                        cute.printf("MEGA_MOE_BFC slot overflow: expert {} slot {}", expert, slot)
+                        _trap()
+                local_expert = expert - destination_rank * Int32(experts)
+                slot_offset = (
+                    Int64(local_rank * Int32(experts) + local_expert) * Int64(self.max_tokens_per_rank) + Int64(slot)
+                ) * Int64(8)
+                _st_relaxed_sys_b64(
+                    rows_address + slot_offset,
+                    _tagged_word(tag, _metadata_low(route // Int32(self.topk), route % Int32(self.topk), local_rank)),
+                )
+                if cutlass.const_expr(self.apply_topk_at_fc1):
+                    _st_relaxed_sys_b64(scores_address + slot_offset, _tagged_word(tag, _float_bits(scores_flat[route])))
+    iket.range_pop()
+
+    # Counts once every route of the block is numbered; zero counts too, so every word carries this launch's tag.
+    cute.arch.sync_threads()
+    iket.range_push("router.bfc_counts")
+    if self._router_thread_idx < Int32(experts_per_cta // 2):
+        k = self._router_thread_idx
+        low = histogram[Int32(2) * k] | (histogram[Int32(2) * k + Int32(1)] << Int32(16))
+        word_idx = local_rank * Int32(experts // 2) + (first_expert - destination_rank * Int32(experts)) // Int32(2) + k
+        _st_relaxed_sys_b64(
+            self._device_workspace.ptr(_COUNTS).toint() + peer_offset + Int64(word_idx) * Int64(8),
+            _tagged_word(tag, low),
+        )
+    iket.range_pop()
 
 
 @cute.jit
@@ -394,34 +430,33 @@ def _router_single_cta(self, topk_indices, topk_scores, smem_base: cute.Pointer)
         ("router", _mode, self.world_size),
         f"MEGA_MOE_BFC router: mode={_mode} (EP size {self.world_size}, {self.experts_per_rank} experts per rank).",
     )
-    # The helper CTA has nothing to do: no peer sizes to wait for, no push table.
-    if self._router_linear_cta_idx < Int32(self.router_data_cta_count):
-        block_thread_count = self.router_warps_per_cta * 32
-        tag = _tag(self._device_workspace)
-        # After the epoch read: each later tagged store of this thread is a release pattern
-        # covering the payload rows earlier kernels wrote.
-        cute.arch.fence_acq_rel_sys()
-        histogram = self._router_smem_workspace.tensor(self.router_data_histogram_region, smem_base)
-        for zero_round in cutlass.range_constexpr(ceil_div(self.expert_count_with_trash, block_thread_count)):
-            expert = Int32(zero_round * block_thread_count) + self._router_thread_idx
-            if expert < Int32(self.expert_count_with_trash):
-                histogram[expert] = Int32(0)
+    if cutlass.const_expr(_mode == "full"):
+        if self._router_linear_cta_idx < Int32(self.router_push_cta_count):
+            _send_expert_block(self, topk_indices, topk_scores, smem_base)
+    else:
+        # Counts mode: the data CTA; the helper CTA has nothing to do (no peer sizes to wait for, no push table).
+        if self._router_linear_cta_idx < Int32(self.router_data_cta_count):
+            block_thread_count = self.router_warps_per_cta * 32
+            tag = _tag(self._device_workspace)
+            # After the epoch read: each later tagged store of this thread is a release pattern
+            # covering the payload rows earlier kernels wrote.
+            cute.arch.fence_acq_rel_sys()
+            histogram = self._router_smem_workspace.tensor(self.router_data_histogram_region, smem_base)
+            for zero_round in cutlass.range_constexpr(ceil_div(self.expert_count_with_trash, block_thread_count)):
+                expert = Int32(zero_round * block_thread_count) + self._router_thread_idx
+                if expert < Int32(self.expert_count_with_trash):
+                    histogram[expert] = Int32(0)
 
-        iket.range_push("router.histogram")
-        expert_registers, score_registers = self._load_router_inputs(topk_indices, topk_scores)
-        cute.arch.sync_threads()
-        within_expert_indices = self._build_histogram(expert_registers, histogram)
-        iket.range_pop()
-
-        iket.range_push("router.bfc_counts")
-        _send_counts(self, histogram, tag)
-        iket.range_pop()
-
-        if cutlass.const_expr(_mode == "full"):
-            iket.range_push("router.bfc_rows")
-            _send_rows(self, expert_registers, within_expert_indices, score_registers, tag, topk_indices.dtype)
+            iket.range_push("router.histogram")
+            expert_registers, score_registers = self._load_router_inputs(topk_indices, topk_scores)
+            cute.arch.sync_threads()
+            within_expert_indices = self._build_histogram(expert_registers, histogram)
             iket.range_pop()
-        else:
+
+            iket.range_push("router.bfc_counts")
+            _send_counts(self, histogram, tag)
+            iket.range_pop()
+
             # The stock sort and dump, without the size broadcast.
             iket.range_push("router.sort")
             trash_bucket = self.expert_count_padded

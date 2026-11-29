@@ -118,6 +118,22 @@ def _ld_acquire_sys_b64(address: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
+def _ld_relaxed_sys_b64(address: Int64, *, loc=None, ip=None) -> Int64:
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [address.ir_value()],
+            "ld.relaxed.sys.global.b64 $0, [$1];",
+            "=l,l",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _fence_proxy_async_global(*, loc=None, ip=None) -> None:
     llvm.inline_asm(None, [], "fence.proxy.async.global;", "", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
 
@@ -227,6 +243,32 @@ def _float_bits(value) -> Int32:
 
 
 @cute.jit
+def _wait_words(words: cute.Tensor, address: Int64, tag: Int32, count: int) -> None:
+    """Fills ``words`` with ``count`` consecutive tagged words: relaxed loads all in flight, re-read until
+    every tag matches, then one system fence (an acquire pattern for every word this thread read)."""
+    for k in cutlass.range_constexpr(count):
+        words[k] = _ld_relaxed_sys_b64(address + Int64(8 * k))
+    ready = Int32(0)
+    spins = Int32(0)
+    while ready == Int32(0):
+        ready = Int32(1)
+        for k in cutlass.range_constexpr(count):
+            if Int32(words[k] >> Int64(32)) != tag:
+                ready = Int32(0)
+        if ready == Int32(0):
+            nanosleep(_poll_ns)
+            for k in cutlass.range_constexpr(count):
+                if Int32(words[k] >> Int64(32)) != tag:
+                    words[k] = _ld_relaxed_sys_b64(address + Int64(8 * k))
+            if cutlass.const_expr(_debug):
+                spins = spins + Int32(1)
+                if spins == Int32(_DEBUG_SPIN_LIMIT):
+                    cute.printf("MEGA_MOE_BFC count timeout: address {} tag {}", address, tag)
+                    _trap()
+    cute.arch.fence_acq_rel_sys()
+
+
+@cute.jit
 def _gather_counts(component, device_workspace, tag: Int32, local_rank: Int32, sums: cute.Tensor, ring, lane: Int32):
     """One warp waits for every source's counts of this rank's experts; lane 0 writes the sums.
 
@@ -238,13 +280,21 @@ def _gather_counts(component, device_workspace, tag: Int32, local_rank: Int32, s
     if cutlass.const_expr(_mode == "counts"):
         first_word = local_rank * Int32(component.experts_per_rank // 2)
     counts_address = device_workspace.ptr(_COUNTS).toint()
+    words = cute.make_rmem_tensor((component.experts_per_rank // 2,), cutlass.Int64)
+    for k in cutlass.range_constexpr(component.experts_per_rank // 2):
+        words[k] = Int64(0)
+    if lane < Int32(world):
+        _wait_words(
+            words,
+            counts_address + (Int64(lane) * Int64(row_words) + Int64(first_word)) * Int64(8),
+            tag,
+            component.experts_per_rank // 2,
+        )
     for k in cutlass.range_constexpr(component.experts_per_rank // 2):
         count_lo = Int32(0)
         count_hi = Int32(0)
         if lane < Int32(world):
-            word = _poll(
-                counts_address + (Int64(lane) * Int64(row_words) + Int64(first_word + Int32(k))) * Int64(8), tag
-            )
+            word = words[k]
             count_lo = Int32(word & Int64(0xFFFF))
             count_hi = Int32((word >> Int64(16)) & Int64(0xFFFF))
             if cutlass.const_expr(ring is not None):
@@ -380,38 +430,36 @@ def _send_expert_block(self, topk_indices, topk_scores, smem_base: cute.Pointer)
         histogram[self._router_thread_idx] = Int32(0)
     cute.arch.sync_threads()
 
-    iket.range_push("router.bfc_rows")
     route_total = self.max_tokens_per_rank * self.topk
+    route_rounds = ceil_div(route_total, block_thread_count)
     topk_flat = cute.make_tensor(topk_indices.iterator, cute.make_layout((route_total,)))
-    for route_round in cutlass.range_constexpr(ceil_div(route_total, block_thread_count)):
+    # Number this block's routes (slot -1: not this block's), then counts, then rows: the destination
+    # learns its pool layout before the rows land.
+    iket.range_push("router.bfc_number")
+    slots = cute.make_rmem_tensor((route_rounds,), cutlass.Int32)
+    experts_of_route = cute.make_rmem_tensor((route_rounds,), cutlass.Int32)
+    for route_round in cutlass.range_constexpr(route_rounds):
+        slots[route_round] = Int32(-1)
+        experts_of_route[route_round] = Int32(0)
         route = Int32(route_round * block_thread_count) + self._router_thread_idx
         if route < Int32(route_total):
             expert = Int32(topk_flat[route])
             if (expert >= first_expert) & (expert < first_expert + Int32(experts_per_cta)) & (
                 expert < Int32(self.expert_count)
             ):
-                slot = Int32(
+                experts_of_route[route_round] = expert
+                slots[route_round] = Int32(
                     cute.arch.atomic_add(histogram.iterator + (expert - first_expert), Int32(1), sem="relaxed", scope="cta")
                 )
                 if cutlass.const_expr(_debug):
                     # Slots hold max_tokens_per_rank routes per (source, expert): top-k ids must be unique per token.
-                    if slot >= Int32(self.max_tokens_per_rank):
-                        cute.printf("MEGA_MOE_BFC slot overflow: expert {} slot {}", expert, slot)
+                    if slots[route_round] >= Int32(self.max_tokens_per_rank):
+                        cute.printf("MEGA_MOE_BFC slot overflow: expert {} slot {}", expert, slots[route_round])
                         _trap()
-                local_expert = expert - destination_rank * Int32(experts)
-                slot_offset = (
-                    Int64(local_rank * Int32(experts) + local_expert) * Int64(self.max_tokens_per_rank) + Int64(slot)
-                ) * Int64(8)
-                _st_relaxed_sys_b64(
-                    rows_address + slot_offset,
-                    _tagged_word(tag, _metadata_low(route // Int32(self.topk), route % Int32(self.topk), local_rank)),
-                )
-                if cutlass.const_expr(self.apply_topk_at_fc1):
-                    _st_relaxed_sys_b64(scores_address + slot_offset, _tagged_word(tag, _float_bits(scores_flat[route])))
+    cute.arch.sync_threads()
     iket.range_pop()
 
-    # Counts once every route of the block is numbered; zero counts too, so every word carries this launch's tag.
-    cute.arch.sync_threads()
+    # Zero counts too, so every word carries this launch's tag.
     iket.range_push("router.bfc_counts")
     if self._router_thread_idx < Int32(experts_per_cta // 2):
         k = self._router_thread_idx
@@ -421,6 +469,23 @@ def _send_expert_block(self, topk_indices, topk_scores, smem_base: cute.Pointer)
             self._device_workspace.ptr(_COUNTS).toint() + peer_offset + Int64(word_idx) * Int64(8),
             _tagged_word(tag, low),
         )
+    iket.range_pop()
+
+    iket.range_push("router.bfc_rows")
+    for route_round in cutlass.range_constexpr(route_rounds):
+        if slots[route_round] >= Int32(0):
+            route = Int32(route_round * block_thread_count) + self._router_thread_idx
+            local_expert = experts_of_route[route_round] - destination_rank * Int32(experts)
+            slot_offset = (
+                Int64(local_rank * Int32(experts) + local_expert) * Int64(self.max_tokens_per_rank)
+                + Int64(slots[route_round])
+            ) * Int64(8)
+            _st_relaxed_sys_b64(
+                rows_address + slot_offset,
+                _tagged_word(tag, _metadata_low(route // Int32(self.topk), route % Int32(self.topk), local_rank)),
+            )
+            if cutlass.const_expr(self.apply_topk_at_fc1):
+                _st_relaxed_sys_b64(scores_address + slot_offset, _tagged_word(tag, _float_bits(scores_flat[route])))
     iket.range_pop()
 
 
@@ -531,16 +596,21 @@ def _push_placed_routes(self) -> None:
         pool_base = Int32(0)
         ring_offset = Int32(0)
         route_count = Int32(0)
+        words = cute.make_rmem_tensor((experts // 2,), cutlass.Int64)
+        for k in cutlass.range_constexpr(experts // 2):
+            words[k] = Int64(0)
+        if lane < Int32(world):
+            _wait_words(
+                words,
+                counts_address + (Int64(lane) * Int64(row_words) + Int64(destination_begin_expert // Int32(2))) * Int64(8),
+                tag,
+                experts // 2,
+            )
         for k in cutlass.range_constexpr(experts // 2):
             count_lo = Int32(0)
             count_hi = Int32(0)
             if lane < Int32(world):
-                word = _poll(
-                    counts_address
-                    + (Int64(lane) * Int64(row_words) + Int64(destination_begin_expert // Int32(2) + Int32(k)))
-                    * Int64(8),
-                    tag,
-                )
+                word = words[k]
                 count_lo = Int32(word & Int64(0xFFFF))
                 count_hi = Int32((word >> Int64(16)) & Int64(0xFFFF))
             expert_lo = destination_begin_expert + Int32(2 * k)

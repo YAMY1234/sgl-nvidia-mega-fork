@@ -23,6 +23,7 @@ same choice.
 """
 
 import hashlib
+import importlib
 import logging
 
 import cutlass
@@ -36,7 +37,6 @@ from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe import bootstrap_pa
 # Puts FlashInfer's vendored kernel tree (package ``sources``) on sys.path.
 bootstrap_paths()
 
-from sources.communication.nvlink_domain import token_comm as _token_comm_module  # noqa: E402
 from sources.communication.nvlink_domain.token_comm import (  # noqa: E402
     TokenCommNonDeterministic,
     _copy_atom,
@@ -57,8 +57,13 @@ from sources.helpers.utils import ceil_div  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-# The FlashInfer 0.7.3 file whose methods this module replaces.
-TOKEN_COMM_SHA256 = "4731d31ad1871b24e6a22c1d6fad3bee33794a54ae0ec192632dc13d6f8d4134"
+# The FlashInfer 0.7.3 files this module replaces methods of, or relies on the call sites of.
+PINNED_SHA256 = {
+    "sources.communication.nvlink_domain.token_comm": "4731d31ad1871b24e6a22c1d6fad3bee33794a54ae0ec192632dc13d6f8d4134",
+    "sources.kernel_src.rubin.inference.mega.block_scaled_swap_ab_mega_moe_kernel": (
+        "a578368593bed9cf91b8dacf16fa65f8ab822a3001bb457e053f2b4b179013a0"
+    ),
+}
 
 _EPOCH = "bfc.epoch"  # local Int32: tag = epoch + 1
 _COUNTS = "bfc.counts"  # shared: [src][count word]
@@ -109,6 +114,11 @@ def _ld_acquire_sys_b64(address: Int64, *, loc=None, ip=None) -> Int64:
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def _fence_proxy_async_global(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [], "fence.proxy.async.global;", "", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -353,6 +363,11 @@ def _send_rows(self, expert_registers, within_expert_indices, score_registers, t
     for register_idx in cutlass.range_constexpr(cute.size(expert_registers)):
         expert = expert_registers[register_idx]
         if expert != Int32(self.expert_count_padded):
+            if cutlass.const_expr(_debug):
+                # Slots hold max_tokens_per_rank routes per (source, expert): top-k ids must be unique per token.
+                if within_expert_indices[register_idx] >= Int32(self.max_tokens_per_rank):
+                    cute.printf("MEGA_MOE_BFC slot overflow: expert {} index {}", expert, within_expert_indices[register_idx])
+                    _trap()
             token_idx, topk_slot = self._router_value_coordinate(register_idx, topk_index_type)
             destination_rank = expert // Int32(experts)
             local_expert = expert - destination_rank * Int32(experts)
@@ -681,14 +696,17 @@ def _token_in(self, smem_workspace, smem_base: cute.Pointer) -> None:
                 )
             word = _poll(rows_address + row_index * Int64(8), tag)
             metadata = _decode_metadata(word)
-            # Epilogue (token back) reads the stock record of each pool row.
+            # Epilogue (token back) reads the stock record of each pool row. The consumed word is
+            # cleared, so no slot can hold a stale word whose tag the epoch wraps back to.
             with cute.arch.elect_one():
                 stg_b64(
                     pool_metadata_address + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes), metadata.pack()
                 )
+                stg_b64(rows_address + row_index * Int64(8), Int64(0))
             if cutlass.const_expr(self.apply_topk_at_fc1):
                 score_word = _poll(row_scores_address + row_index * Int64(8), tag)
                 with cute.arch.elect_one():
+                    stg_b64(row_scores_address + row_index * Int64(8), Int64(0))
                     cute.arch.store(
                         cute.make_ptr(
                             cutlass.Int32,
@@ -717,6 +735,8 @@ def _token_in(self, smem_workspace, smem_base: cute.Pointer) -> None:
             remote_sf_row = remote_sf[Int64(metadata.src_token), None]
 
             with cute.arch.elect_one():
+                # The tag was read by the generic proxy; the payload is read by TMA (async proxy).
+                _fence_proxy_async_global()
                 cute.arch.mbarrier_arrive_and_expect_tx(warp_mbarrier, Int32(activation_bytes + activation_sf_bytes))
                 tma_load_1d(
                     warp_activation_stage.iterator,
@@ -804,9 +824,12 @@ def _reset_tail(self) -> None:
 # ----- Install -----
 
 
-def token_comm_sha256() -> str:
-    with open(_token_comm_module.__file__, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+def pinned_sha256() -> dict:
+    out = {}
+    for name in PINNED_SHA256:
+        with open(importlib.import_module(name).__file__, "rb") as f:
+            out[name] = hashlib.sha256(f.read()).hexdigest()
+    return out
 
 
 def install(mode: str, poll_ns: int, debug: bool) -> None:
@@ -816,9 +839,9 @@ def install(mode: str, poll_ns: int, debug: bool) -> None:
         if (_mode, _poll_ns, _debug) != (mode, poll_ns, debug):
             raise RuntimeError(f"MEGA_MOE_BFC is installed as {(_mode, _poll_ns, _debug)}, not {(mode, poll_ns, debug)}")
         return
-    sha = token_comm_sha256()
-    if sha != TOKEN_COMM_SHA256:
-        raise RuntimeError(f"MEGA_MOE_BFC replaces methods of FlashInfer 0.7.3's token_comm.py; found sha256 {sha}")
+    found = pinned_sha256()
+    if found != PINNED_SHA256:
+        raise RuntimeError(f"MEGA_MOE_BFC is written against FlashInfer 0.7.3's kernel files {PINNED_SHA256}; found {found}")
     _mode, _poll_ns, _debug = mode, poll_ns, debug
     _inner_reset_tail = TokenCommNonDeterministic.reset_tail
     _MetadataPushRouter._register_router_workspace = _register_router_workspace

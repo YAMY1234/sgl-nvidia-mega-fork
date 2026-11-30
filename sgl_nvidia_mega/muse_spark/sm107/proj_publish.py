@@ -28,6 +28,11 @@ Numerics: the unpooler's TGV column-slice GEMM is bitwise equal to the replicate
 and the published values reach the boundary through SGLang's all-gather marker rule (an exact +0.0 half arrives as -0.0),
 as SGLang's own gathered path does. The pooler's slice GEMM differs from the replicated cuBLAS GEMM in summation order below
 136 rows on this image (a reduction-order class) and is bitwise above (units).
+
+The publish GEMM and the consumers in ``csrc/proj_publish.cuh`` step the push plane's per-block phase counters. SGLang's
+shared symmetric workspace (sgl-project/sglang#49382, in SGLang main) keeps one epoch word per plane instead; the kernels
+are not ported to it, so on such an SGLang the component refuses at registration and SGLang runs its own pooler and
+unpooler.
 """
 
 from __future__ import annotations
@@ -66,11 +71,12 @@ SGLANG_READS = {
 # The SGLang code the published paths reproduce: the unpooler's local GEMM and the pooler's BF16 dispatch (the publish
 # GEMM computes the same products), the FFN boundary's all-gather + norm (its consumer side) and the experts' per-token
 # NVFP4 prepare of the published pooler output. SGLang cf6133a adds a fused-norm static-scale branch to prepare_input;
-# the per-token branch reproduced here is the same in cf6133a and 306ccf6.
+# the per-token branch reproduced here is the same in cf6133a and 306ccf6. gemm_local and all_gather_norm_residual take
+# the shared workspace's lease in SGLang main (same arithmetic), where the component refuses (see the docstring).
 SGLANG_MIRRORS = {
-    "srt/layers/communication/muse_spark_gemm_ag.py:gemm_local": "0a15453a08860d1f",
+    "srt/layers/communication/muse_spark_gemm_ag.py:gemm_local": "5ddfc71a56e900f7",
     "srt/layers/quantization/unquant.py:bf16_gemm_dispatch": "a774516d6d09eec9",
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "c00da7c4e5cd2fea",
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "c0df708450513d02",
     "srt/layers/muse_spark/muse_spark_fp4_moe.py:MuseSpark1xFp4Experts.prepare_input": (
         "2c05166d10dbdde1",
         "18c9c22c720f18e0",
@@ -88,6 +94,9 @@ SITES_ENV = "MUSE_VR_PROJ_PUBLISH_SITES"
 DEFAULT_ROWS = (56, 336)
 DEFAULT_U_ROWS = (192, 288)
 H, EH = 8192, 4096
+# SGLang's shared symmetric workspace (sgl-project/sglang#49382): one epoch word per push plane in place of the
+# per-block counters
+SHARED_WORKSPACE = "srt/distributed/device_communicators/symm_workspace.py"
 
 _state = {
     "engaged": None,
@@ -307,10 +316,25 @@ def install() -> None:
         fp4.MuseSpark1xFp4Experts.prepare_input = prepare_input
 
 
+def _push_plane_kept() -> bool:
+    """Whether SGLang keeps the per-block push-plane counters the publish kernels step (no shared symmetric workspace);
+    read from the source tree, which plugin registration must not import."""
+    root = bed.sglang_root()
+    return root is not None and not (root / "sglang" / SHARED_WORKSPACE).is_file()
+
+
 def register() -> bool:
     if _state["engaged"] is not None:
         return _state["engaged"]
     if not bed.enabled(NAME):
+        _state["engaged"] = False
+        return False
+    if not _push_plane_kept():
+        bed.report(
+            NAME,
+            False,
+            reason="the publish kernels are not ported to SGLang's shared symmetric workspace",
+        )
         _state["engaged"] = False
         return False
     try:

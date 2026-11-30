@@ -38,8 +38,10 @@ SGLANG_READS = {
     "kernels/ops/layernorm/muse_spark_norm_residual_jit.py|kernels/ops/muse_spark_v12/norm_residual.py": (
         "norm_residual_launch_config",
     ),
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "_allocate_symmetric_memory",
+    "srt/distributed/device_communicators/symm_workspace.py": (
+        "SymmetricBuffer",
+        "multicast_ptr",
+        "slabs",
     ),
 }
 
@@ -142,8 +144,8 @@ class TailWorkspace:
         max_rows: int = MAX_ROWS,
     ):
         import torch.distributed as dist
-        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-            _allocate_symmetric_memory,
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            SymmetricBuffer,
         )
 
         if not 2 <= world <= MAX_WORLD:
@@ -156,10 +158,8 @@ class TailWorkspace:
         self.push_grid = self.n_local // ROWS_PER_CTA
         self.parity_bytes = max_rows * hidden * 4
         total = 2 * self.parity_bytes + _COUNTER_BYTES
-        self._tensor, symm = _allocate_symmetric_memory(
-            total, device=device, group=group
-        )
-        slabs = [symm.get_buffer(i, [total], torch.uint8) for i in range(world)]
+        self._buffer = SymmetricBuffer(group, device, total)
+        slabs = self._buffer.slabs
         slabs[rank].zero_()
         self.seq = torch.zeros(
             self.push_grid, dtype=torch.int32, device=device

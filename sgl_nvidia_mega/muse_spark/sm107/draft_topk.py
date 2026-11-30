@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``draft_topk`` (env ``MUSE_VR_DRAFT_TOPK=1``, default off).
 
-The DFLASH candidate selector takes the top-k of the draft head's logits per draft position (``models/dflash.py``
-``_radix_topk``: ``flashinfer.top_k(..., sorted=True, deterministic=True)``, a radix select plus a stable sort). This
-component serves that call with one multi-CTA exact top-k kernel (``ops/draft_topk``, ``csrc/draft_topk.cuh``) for 2-D
-contiguous CUDA bf16/fp16/fp32 inputs with k <= 32 and at most 65536 columns; other calls run stock.
+The DFLASH candidate selector (``candidate_topk`` in ``models/dflash.py``) takes the top-k of the draft head's logits per
+draft position with ``radix_topk`` (``kernels/ops/sampling/topk.py``: ``flashinfer.top_k(..., sorted=True,
+deterministic=True)``, a radix select plus a stable sort). This component serves that call with one multi-CTA exact top-k
+kernel (``ops/draft_topk``, ``csrc/draft_topk.cuh``) for 2-D contiguous CUDA bf16/fp16/fp32 inputs with k <= 32 and at
+most 65536 columns; other calls run stock. SGLang also calls ``radix_topk`` outside the selector (the top-k sampling in
+``speculative/dflash_utils.py``), and a hook on it reaches every module that imported it, so the component acts only on
+calls made inside ``candidate_topk``.
 
 Numerics: the selected set and order are those of the composite key (value descending, then ascending column). They
 equal flashinfer's wherever the k-th and (k+1)-th values differ; where they tie, flashinfer's deterministic choice
@@ -42,28 +45,40 @@ from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/models/dflash.py": ("_radix_topk",),
+    "srt/models/dflash.py": ("candidate_topk", "radix_topk"),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
-# The candidate selector call this component serves
-SGLANG_MIRRORS = {"srt/models/dflash.py:_radix_topk": "a8a720118d9ddb49"}
+# The candidate selector's top-k call this component serves
+SGLANG_MIRRORS = {"kernels/ops/sampling/topk.py:radix_topk": "4bd1e941f2b2bd60"}
 
 
 logger = logging.getLogger(__name__)
 
 NAME = "draft_topk"  # env MUSE_VR_DRAFT_TOPK
-TARGET = "sglang.srt.models.dflash._radix_topk"
+TARGET = "sglang.srt.models.dflash.radix_topk"
+T_SELECTOR = "sglang.srt.models.dflash.candidate_topk"
+
+_state = {"selector_depth": 0}  # > 0 while candidate_topk runs
 
 
 def enabled() -> bool:
     return bed.enabled(NAME)
 
 
+def around_candidate_topk(original, *args, **kwargs):
+    _state["selector_depth"] += 1
+    try:
+        return original(*args, **kwargs)
+    finally:
+        _state["selector_depth"] -= 1
+
+
 def around_radix_topk(original, scores, k, *args, **kwargs):
     from .ops import draft_topk as op
 
     if (
-        args
+        not _state["selector_depth"]
+        or args
         or kwargs
         or not isinstance(scores, torch.Tensor)
         or not op.supported(scores, int(k))
@@ -127,6 +142,7 @@ def register() -> bool:
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    HookRegistry.register(T_SELECTOR, around_candidate_topk, HookType.AROUND)
     HookRegistry.register(TARGET, around_radix_topk, HookType.AROUND)
     bed.report(NAME, True)
     return True

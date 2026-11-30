@@ -50,14 +50,14 @@ SGLANG_READS = {
 }
 
 # The SGLang functions whose code this module relies on, by the digest of their code (test/unit/test_contract.py
-# recomputes them on the installed SGLang). One digest: the same in SGLang cf6133a and 306ccf6.
+# recomputes them on the installed SGLang).
 SGLANG_MIRRORS = {
     # one workspace(...) lookup, then ws.handle.barrier(channel=0), then the launch
     "kernels/ops/communication/sp_collective_gemm.py:matmul_reduce_scatter": "eee82831fa289a66",
     # imports matmul_reduce_scatter from its module at call time (so the wrapped function is the one called)
-    "srt/layers/layernorm_sp.py:row_parallel_gbar_matmul": "8bfbed80df1b9e08",
+    "srt/layers/layernorm_sp.py:row_parallel_gbar_matmul": "eb12fef27a69d7a4",
     # one call per model forward; every decoder layer's only reduce-scatter call is its o_proj, after its qkv all-gather
-    "srt/models/muse_spark.py:MuseSpark1xModel.forward": "82b3cba268aa1fdc",
+    "srt/models/muse_spark.py:MuseSpark1xModel.forward": "5a17d5920ad718b9",
 }
 
 

@@ -77,13 +77,10 @@ SGLANG_READS = {
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
 # forward_extend: plain EXTEND / MIXED -> _trtllm_context_attn -> flashinfer.prefill.trtllm_batch_context_with_kv_cache,
-# the path ``_around_extend`` predicts. SGLang cf6133a and 306ccf6 differ in the KV-pool access, the fmha_v2, CP and FP8
-# mixed-batch paths; the calls the hooks take are unchanged (a call over part of the batch fails the row check).
+# the path ``_around_extend`` predicts. The hooks take none of its sliding-window, fmha_v2, CP or FP8 mixed-batch paths and
+# pass the context call SGLang's own arguments (a call over part of the batch fails the row check).
 SGLANG_MIRRORS = {
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": (
-        "1445b85387928caf",
-        "8e36076dafabff66",
-    ),
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "4e969397e09f4fed",
 }
 
 

@@ -37,8 +37,10 @@ import torch
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "_allocate_symmetric_memory",
+    "srt/distributed/device_communicators/symm_workspace.py": (
+        "SymmetricBuffer",
+        "multicast_ptr",
+        "slabs",
     ),
     "kernels/jit/utils/__init__.py": (
         "is_arch_support_pdl",
@@ -128,13 +130,25 @@ def _align(n: int) -> int:
     return (n + _ALIGN - 1) // _ALIGN * _ALIGN
 
 
+class _SymmetricViews:
+    """An SGLang ``SymmetricBuffer`` as the arena reads an allocation: per-rank views and the multicast address."""
+
+    def __init__(self, buffer):
+        self.buffer = buffer
+        self.multicast_ptr = buffer.multicast_ptr
+
+    def get_buffer(self, r, shape, dtype):
+        return self.buffer.slabs[r].view(dtype)[: shape[0]]
+
+
 def allocate_symmetric(nbytes: int, device: torch.device, group):
-    """Symmetric allocation on ``group`` (SGLang's helper; collective)."""
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-        _allocate_symmetric_memory,
+    """Symmetric allocation on ``group`` (SGLang's ``SymmetricBuffer``; collective): (owner, views)."""
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        SymmetricBuffer,
     )
 
-    return _allocate_symmetric_memory(nbytes, device=device, group=group)
+    buffer = SymmetricBuffer(group, device, nbytes)
+    return buffer, _SymmetricViews(buffer)
 
 
 class _LocalSymm:

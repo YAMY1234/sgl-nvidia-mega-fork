@@ -29,13 +29,10 @@ SGLANG_READS = {
     "srt/models/dflash.py": ("_project_candidate_logits",),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
-# The dense branch this component replaces, hidden @ w[:num_org].T in both SGLang cf6133a and 306ccf6 (cf6133a may run
-# it through SGLang's bf16 dispatch, which the component's fixed cuBLASLt entries bypass)
+# The dense branch this component replaces, hidden @ w[:num_org].T (SGLang may run it through its bf16 dispatch, which the
+# component's fixed cuBLASLt entries bypass; the split-K head branch before it is gfx1250's)
 SGLANG_MIRRORS = {
-    "srt/models/dflash.py:_project_candidate_logits": (
-        "187341f0e71ade0a",
-        "40ece2f4e6a71ede",
-    ),
+    "srt/models/dflash.py:_project_candidate_logits": "7bb97346a98d9369",
 }
 
 

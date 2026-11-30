@@ -35,8 +35,14 @@ from sgl_nvidia_mega.muse_spark.components import bed
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
-        "_allocate_symmetric_memory",
+    "srt/distributed/device_communicators/symm_workspace.py": (
+        "SymmetricBuffer",
+        "WorkspaceLease",
+        "device",
+        "group",
+        "rank",
+        "slabs",
+        "world_size",
     ),
     "kernels/ops/communication/muse_spark_moe_finalize_all_reduce.py": (
         "FusedPostExpertNormWeightedSumTRTLLM",
@@ -45,8 +51,8 @@ SGLANG_READS = {
         "_should_use_pdl",
     ),
     "srt/layers/communication/muse_spark_finalize_workspace.py": (
-        "communicator",
         "controller_count",
+        "lease",
         "max_tokens",
         "sm_count",
         "validate",
@@ -108,8 +114,8 @@ class Fin2Arena:
     device state: one transfer counter per block index (``max_blocks + 16``) and a sticky error word.
 
     ``views``: when given (single-process emulation in tests), the list of every emulated rank's uint8 view of an
-    arena-sized buffer; no collective is used. Otherwise the arena is allocated with SGLang's symmetric-memory helper on
-    ``group`` (collective: every rank constructs it at the same point, outside CUDA-graph capture).
+    arena-sized buffer; no collective is used. Otherwise the arena is a ``SymmetricBuffer`` of SGLang's on ``group`` (the
+    tensor-parallel CPU group; collective: every rank constructs it at the same point, outside CUDA-graph capture).
     """
 
     def __init__(
@@ -159,17 +165,12 @@ class Fin2Arena:
         )
         if views is None:
             import torch.distributed as dist
-            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-                _allocate_symmetric_memory,
+            from sglang.srt.distributed.device_communicators.symm_workspace import (
+                SymmetricBuffer,
             )
 
-            self._tensor, symm = _allocate_symmetric_memory(
-                self.total_bytes, device=device, group=group
-            )
-            self.views = [
-                symm.get_buffer(r, [self.total_bytes], torch.uint8)
-                for r in range(world)
-            ]
+            self._buffer = SymmetricBuffer(group, device, self.total_bytes)
+            self.views = self._buffer.slabs
             # Initial state (phase-1 slots 0, phase-2 slots 0xFFFFFFFF, credits 0, counters 0) written and complete on every
             # rank before any rank can launch a transfer: device sync, then a barrier of the group.
             self._init_own()
@@ -221,14 +222,14 @@ def arena(ar_workspace, hidden: int):
     with _lock:
         if _state["arena"] is None and _state["arena_err"] is None:
             try:
-                comm = ar_workspace.communicator
+                lease = ar_workspace.lease
                 rows = min(max_m(), int(ar_workspace.max_tokens))
                 blocks = int(ar_workspace.sm_count)
                 _state["arena"] = Fin2Arena(
-                    comm.group,
-                    comm.device,
-                    comm.rank,
-                    comm.world_size,
+                    lease.group,
+                    lease.device,
+                    lease.rank,
+                    lease.world_size,
                     hidden,
                     rows,
                     blocks,

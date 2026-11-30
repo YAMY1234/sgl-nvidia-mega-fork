@@ -31,6 +31,11 @@ SGLANG_READS = {
         "load_jit",
         "make_cpp_args",
     ),
+    "srt/distributed/device_communicators/custom_all_reduce_v2.py": (
+        "choose_algo",
+        "config",
+        "forced_algo",
+    ),
 }
 
 
@@ -62,19 +67,15 @@ def stock_zero_sign_flag(comm, nbytes: int, graph: bool = True) -> int:
     nbytes = int(nbytes)
     if comm is None or getattr(comm, "disabled", True) or nbytes <= 0 or nbytes % 16:
         return 0
-    override = getattr(comm, "override_algo", None)
-    pick = getattr(comm, "_pick_config", None)
-    if override is not None:
-        algo = override
-    elif pick is not None:
-        cfg = pick(nbytes, bool(graph))
-        algo = None if cfg is None else cfg.algo
-    else:  # older communicator: its own query (current capture state decides graph vs eager)
-        push = any(
-            getattr(comm, n, lambda _b: False)(nbytes)
-            for n in ("uses_one_shot_push", "uses_two_shot_push")
+    if comm.forced_algo is not None:
+        algo = comm.forced_algo
+    else:
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            choose_algo,
         )
-        return STOCK_ZERO_SIGN if push else 0
+
+        choice = choose_algo(comm.config, nbytes, can_use_graph=bool(graph))
+        algo = None if choice is None else choice.algo
     name = getattr(algo, "name", str(algo)).upper()
     return STOCK_ZERO_SIGN if (algo is not None and "PUSH" in name) else 0
 

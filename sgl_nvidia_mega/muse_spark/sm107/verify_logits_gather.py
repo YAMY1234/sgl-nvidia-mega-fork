@@ -63,7 +63,7 @@ SGLANG_READS = {
 }
 # The deferred gather this component replaces: the method and the NCCL gather + softcap body it runs
 SGLANG_MIRRORS = {
-    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "589dab9e9b5fc360",
+    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "e87ef0b749b82fa4",
     "srt/layers/logits_processor.py:LogitsProcessor._gather_softcap_fused": "d4c2d76b2a1dacbd",
 }
 

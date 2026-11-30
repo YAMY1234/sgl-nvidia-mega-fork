@@ -45,8 +45,8 @@ SGLANG_READS = {
 }
 # The FA4 call this component serves for its shape class (``_eligible`` checks its keywords)
 SGLANG_MIRRORS = {
-    "kernels/ops/attention/flash_attention.py:flash_attn_with_kvcache": "b133c3df871e52d9",
-    "kernels/ops/attention/flash_attention_v4.py:flash_attn_with_kvcache": "5acd5d833ff2e3c7",
+    "kernels/ops/attention/flash_attention.py:flash_attn_with_kvcache": "1172f10e2c266f68",
+    "kernels/ops/attention/flash_attention_v4.py:flash_attn_with_kvcache": "73ab230f312cf778",
 }
 
 
@@ -103,6 +103,8 @@ def _eligible(kw: dict) -> str | None:
         return "causal/softcap/lse"
     if kw.get("only_qv") or kw.get("pack_gqa") is not None:
         return "qv/pack_gqa"
+    if kw.get("rel_bias_presheared"):
+        return "rel_bias_presheared given"
     q, kc, vc = kw.get("q"), kw.get("k_cache"), kw.get("v_cache")
     pt, seqlens = kw.get("page_table"), kw.get("cache_seqlens")
     if not all(

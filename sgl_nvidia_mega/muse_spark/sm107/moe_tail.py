@@ -27,6 +27,9 @@ stream) runs the fused tail for a marked tensor. The workspace (symmetric receiv
 right after ``MuseSpark1xModel.__init__``, before any CUDA graph is captured. Row range:
 ``MUSE_VR_MOE_TAIL_MIN_M`` .. ``MUSE_VR_MOE_TAIL_MAX_M``. Defaults 9 .. 16 at tensor-parallel size 4 and above; off by
 default below size 4.
+
+Where SGLang's boundary class has no ``forward_with_ag`` (SGLang main has none), the component refuses at registration
+instead of registering the reduce hook alone, which would hand the layer its MoE output unprojected.
 """
 
 from __future__ import annotations
@@ -66,14 +69,14 @@ SGLANG_READS = {
 }
 
 # The SGLang functions whose body this module mirrors, by the digest of their code (test/unit/test_contract.py
-# recomputes them on the installed SGLang). One digest: the same in SGLang cf6133a and 306ccf6.
+# recomputes them on the installed SGLang).
 SGLANG_MIRRORS = {
     # the reduction _around_reduce_and_unpool keeps before it hands the unprojected rows to the fused tail
-    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": "8c38fcfb0523752b",
+    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": "84d2840940f3c49b",
     # the boundary operands moe_tail passes (the boundary's own kwargs, built the same way)
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.jit_kernel_kwargs": "f3ddcac4283845af",
     # the all-gather boundary whose arithmetic the second kernel reproduces (its kernel source is listed in NOTICE)
-    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "c00da7c4e5cd2fea",
+    "kernels/ops/communication/muse_spark_all_gather_norm_residual.py:all_gather_norm_residual": "c0df708450513d02",
 }
 
 
@@ -89,6 +92,11 @@ DEFAULT_MAX_M_TP2 = 0
 T_MODEL_INIT = "sglang.srt.models.muse_spark.MuseSpark1xModel.__init__"
 T_REDUCE_UNPOOL = "sglang.srt.models.muse_spark.MuseSpark1xMoE._reduce_and_unpool"
 T_FORWARD_WITH_AG = "sglang.kernels.ops.muse_spark_v12.fused_norm_residual.FusedPostNormResidualPreNorm.forward_with_ag"
+# The files of that class, newest first (the module moved; sgl_compat aliases the old name)
+BOUNDARY_SOURCES = (
+    "kernels/ops/layernorm/muse_spark_norm_residual.py",
+    "kernels/ops/muse_spark_v12/fused_norm_residual.py",
+)
 
 _state: dict = {"ws": None, "comm": None, "pending": None}
 
@@ -262,9 +270,41 @@ def _around_forward_with_ag(original, boundary, stream, local, comm, *args, **kw
     return out, new_stream
 
 
+def _consumer_defined() -> bool:
+    """Whether SGLang's ``FusedPostNormResidualPreNorm`` defines ``forward_with_ag``, the consumer hook's target; read
+    from the source, which plugin registration must not import."""
+    import ast
+
+    cls, attr = T_FORWARD_WITH_AG.rsplit(".", 2)[-2:]
+    root = bed.sglang_root()
+    for rel in BOUNDARY_SOURCES:
+        path = None if root is None else root / "sglang" / rel
+        if path is None or not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text())
+        except (OSError, SyntaxError, ValueError):
+            return False
+        return any(
+            isinstance(node, ast.ClassDef)
+            and node.name == cls
+            and any(
+                isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and f.name == attr
+                for f in node.body
+            )
+            for node in tree.body
+        )
+    return False
+
+
 def register() -> bool:
     """Register the hooks when enabled; returns whether they were registered."""
     if not enabled():
+        return False
+    if not _consumer_defined():
+        # the reduce hook alone would hand the layer its MoE output unprojected
+        bed.report(NAME, False, reason=f"no hook target {T_FORWARD_WITH_AG}")
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 

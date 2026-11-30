@@ -107,18 +107,17 @@ SGLANG_READS = {
 
 # The SGLang functions whose body this module mirrors, by the digest of their code (test/unit/test_contract.py
 # recomputes them on the installed SGLang): an engaged layer reproduces the served decoder layer on owned rows.
-# One digest: the same in SGLang cf6133a and 306ccf6.
 SGLANG_MIRRORS = {
-    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": "16062a0b89c4ee50",
+    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": "51e40503e316c464",
     # the attention as served (qkv_proj, gated attention, o_proj), with the output projection's all-reduce skipped
     "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "68d6e28fc80defe8",
     # the two boundaries, on the owned rows with the launch configuration SGLang picks for M rows
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
     # pooler, router on the side stream, routed top-8 and the expert call with the prepared input
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "b80c7971fd8b3bfc",
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "04c56c86a0d682b6",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
     # unpooler
-    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": "8c38fcfb0523752b",
+    "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": "84d2840940f3c49b",
     # the front launch's pre-expert norm + per-token NVFP4 quantization. SGLang cf6133a, then 306ccf6: cf6133a adds a
     # fused norm + quantization for static-scale checkpoints; the per-token branch reproduced here is unchanged.
     "srt/layers/muse_spark/muse_spark_fp4_moe.py:MuseSpark1xFp4Experts.prepare_input": (

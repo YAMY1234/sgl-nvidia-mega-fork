@@ -1,31 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Component ``fin_2shot`` (env ``MUSE_VR_FIN_2SHOT=1``, default off): wide decode / verify MoE finalize calls fused with a
-TWO-SHOT push all-reduce on the tensor-parallel communicator's own push plane, in the form of SGLang pull request 46724
-(``vendor/sglang_pr46724``: its finalize op, CuTe-DSL kernel and workspace).
+TWO-SHOT push all-reduce, over a wider row range than SGLang's table picks it.
 
-Stock SGLang fuses the routed-MoE finalize (unpermute, post-expert RMSNorm, weighted top-k sum) with a ONE-shot push
-all-reduce up to 384 rows (``FinalizePushWorkspace``) and above that runs the finalize and a standalone all-reduce. The
-pull request adds a two-shot exchange to the same kernel (reduce-scatter by column slice in source-rank order, then a gather
-of the reduced slices) and uses it where the communicator's table picks ``2shot_push``. SGLang 306ccf6's 4-rank table never
-picks ``2shot_push``, so this component forces the two-shot form for ``MUSE_VR_FIN_2SHOT_MIN_M <= M <=
-MUSE_VR_FIN_2SHOT_MAX_M`` (defaults 176 and 1024) and leaves every other call (in particular every M below MIN_M) on
-SGLang's own op unchanged.
+SGLang fuses the routed-MoE finalize (unpermute, post-expert RMSNorm, weighted top-k sum) with the all-reduce of the
+finalized rows (``FusedPostExpertNormWeightedSumTRTLLM`` with a ``FinalizePushWorkspace``): a one-shot push exchange up to
+384 rows, and a two-shot one (reduce-scatter by column slice in source-rank order, then a gather of the reduced slices)
+where the tensor-parallel communicator's table picks ``2shot_push`` (the workspace's ``uses_two_shot_push``); other calls
+run the finalize and a standalone all-reduce. This component forces the two-shot form for ``MUSE_VR_FIN_2SHOT_MIN_M <= M
+<= MUSE_VR_FIN_2SHOT_MAX_M`` (defaults 176 and 1024, capped at the workspace's two-shot capacity) and leaves every other
+call (in particular every M below MIN_M) on SGLang's own path unchanged. The exchange is SGLang's own kernel: the
+component only passes a workspace whose ``uses_two_shot_push`` answers yes for its range.
 
 Hooks (their SGLang names are in ``SGLANG_READS``; ``SGLANG_MIRRORS`` holds the digest of the stock method whose fused
 branch the second hook reproduces):
-- AFTER ``MuseSpark1xMoE.set_finalize_ar_workspace``: once per stock workspace, a pull-request workspace on the same
-  communicator, group, width and multicast setting (model construction, every rank, outside CUDA-graph capture).
+- AFTER ``MuseSpark1xMoE.set_finalize_ar_workspace``: once per stock workspace, a ``FinalizePushWorkspace`` subclass on the
+  same lease, policy, group, width and multicast setting (model construction, every rank, outside CUDA-graph capture).
 - AROUND ``MuseSpark1xMoE._forward_tp``: for a decode / verify call that the stock conditions would fuse except for the row
   cap (non-SP, bf16, expert-TP 1, the workspace's own ``can_fuse``) with M in range, the stock statements of the fused
   branch with that workspace: ``_forward_experts(..., ar_workspace=ws)`` then ``_reduce_and_unpool(output,
   already_reduced=True)``. Other calls run the stock method.
-- AROUND ``FusedPostExpertNormWeightedSumTRTLLM.forward_cute_dsl``: only calls that carry this component's workspace run the
-  pull request's op (``ar_two_shot`` from the workspace); all others run SGLang's op.
 
-Numerics: rank-order fp32 sums with one bf16 rounding, as the pull request states; bitwise to SGLang's fused one-shot path
-where that exists (to 384 rows), value-equal class (a few elements a few ULP) against SGLang's separate finalize +
-all-reduce above it. Exclusive with ``fin2`` (same op hook). Decisions are counted under ``fin_2shot`` in ``bed``.
+Numerics: those of SGLang's two-shot exchange (rank-order fp32 sums with one bf16 rounding); bitwise to SGLang's fused
+one-shot path where that exists (to 384 rows), value-equal class (a few elements a few ULP) against SGLang's separate
+finalize + all-reduce above it. Exclusive with ``fin2``, which replaces the exchange of the same op calls. Decisions are
+counted under ``fin_2shot`` in ``bed``.
 """
 
 from __future__ import annotations
@@ -48,20 +47,17 @@ SGLANG_READS = {
         "_reduce_and_unpool(already_reduced)",
         "moe_tp_size",
     ),
-    "kernels/ops/communication/muse_spark_moe_finalize_all_reduce.py": (
-        "FusedPostExpertNormWeightedSumTRTLLM",
-        "forward_cute_dsl",
-        "topk",
-        "hidden_dim",
-        "eps",
-        "weight_first",
-        "cluster_size",
-    ),
     "srt/layers/communication/muse_spark_finalize_workspace.py": (
-        "communicator",
+        "FinalizePushWorkspace",
+        "can_fuse",
         "group",
         "hidden_dim",
-        "multicast",
+        "lease",
+        "policy",
+        "two_shot_max_tokens",
+        "uses_two_shot_push",
+        "wants_multicast",
+        "world_size",
     ),
     "srt/plugins/hook_registry.py": ("HookRegistry", "HookType"),
 }
@@ -69,7 +65,7 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code (test/unit/test_contract.py
 # recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    # the fused branch _around_forward_tp reproduces statement for statement (SGLang cf6133a and 306ccf6)
+    # the fused branch _around_forward_tp reproduces statement for statement
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
 }
 
@@ -77,12 +73,10 @@ SGLANG_MIRRORS = {
 logger = logging.getLogger("muse_vr_plugin")
 
 NAME = "fin_2shot"
-OP_MODULE = "sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce"
-T_OP = OP_MODULE + ".FusedPostExpertNormWeightedSumTRTLLM.forward_cute_dsl"
 T_TP = "sglang.srt.models.muse_spark.MuseSpark1xMoE._forward_tp"
 T_SET = "sglang.srt.models.muse_spark.MuseSpark1xMoE.set_finalize_ar_workspace"
 
-_state: dict = {"ws": {}, "cls": None, "op": {}}
+_state: dict = {"ws": {}, "cls": None}
 
 
 def enabled() -> bool:
@@ -98,22 +92,25 @@ def max_m() -> int:
 
 
 def workspace_class():
-    """The pull request's workspace with its fused two-shot forced on in MIN_M..MAX_M (capped at its slot capacity)."""
+    """SGLang's finalize workspace with its fused two-shot forced on in MIN_M..MAX_M (capped at its two-shot capacity)."""
     if _state["cls"] is None:
-        from sgl_nvidia_mega.muse_spark.components.vendor.sglang_pr46724 import (
-            muse_spark_finalize_workspace as pr_ws,
+        from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
+            FinalizePushWorkspace,
         )
 
-        class TwoShotFinalizeWorkspace(pr_ws.FinalizePushWorkspace):
+        class TwoShotFinalizeWorkspace(FinalizePushWorkspace):
             def __init__(
-                self, communicator, device_group, hidden_dim, *, multicast, lo, hi
+                self, lease, policy, hidden_dim, *, device_group, multicast, lo, hi
             ):
                 super().__init__(
-                    communicator, device_group, hidden_dim, multicast=multicast
+                    lease,
+                    policy,
+                    hidden_dim,
+                    device_group=device_group,
+                    multicast=multicast,
                 )
                 self.lo = int(lo)
                 self.hi = int(min(hi, self.two_shot_max_tokens))
-                self.max_tokens = self.hi
 
             def uses_two_shot_push(self, num_tokens: int) -> bool:
                 return self.lo <= num_tokens <= self.hi
@@ -128,16 +125,17 @@ def two_shot_workspace(stock_ws):
 
 
 def _after_set_workspace(result, self, workspace, *args, **kwargs):
-    """AFTER ``set_finalize_ar_workspace``: build the pull-request workspace once per stock workspace (collective)."""
+    """AFTER ``set_finalize_ar_workspace``: build this component's workspace once per stock workspace (collective)."""
     if workspace is None or id(workspace) in _state["ws"]:
         return result
     try:
         cls = workspace_class()
         ws = cls(
-            workspace.communicator,
-            workspace.group,
+            workspace.lease,
+            workspace.policy,
             workspace.hidden_dim,
-            multicast=workspace.multicast,
+            device_group=workspace.group,
+            multicast=workspace.wants_multicast,
             lo=min_m(),
             hi=max_m(),
         )
@@ -198,70 +196,15 @@ def _around_forward_tp(
     return self._reduce_and_unpool(output, already_reduced=True)
 
 
-def _pr_op(stock_op):
-    """The pull request's op with the stock op's configuration (cached per stock op)."""
-    op = _state["op"].get(id(stock_op))
-    if op is None:
-        from sgl_nvidia_mega.muse_spark.components.vendor.sglang_pr46724 import (
-            muse_spark_moe_finalize_all_reduce as pr_op,
-        )
-
-        op = pr_op.FusedPostExpertNormWeightedSumTRTLLM(
-            topk=stock_op.topk,
-            hidden_dim=stock_op.hidden_dim,
-            eps=stock_op.eps,
-            weight_first=stock_op.weight_first,
-            cluster_size=stock_op.cluster_size,
-        )
-        _state["op"][id(stock_op)] = op
-    return op
-
-
-def _around_forward_cute_dsl(
-    original,
-    self,
-    gemm2_output,
-    expert_weights,
-    expanded_idx_to_permuted_idx,
-    rms_norm_weight,
-    output,
-    *,
-    ar_workspace=None,
-):
-    if (
-        ar_workspace is None
-        or _state["cls"] is None
-        or not isinstance(ar_workspace, _state["cls"])
-    ):
-        return original(
-            self,
-            gemm2_output,
-            expert_weights,
-            expanded_idx_to_permuted_idx,
-            rms_norm_weight,
-            output,
-            ar_workspace=ar_workspace,
-        )
-    return _pr_op(self).forward_cute_dsl(
-        gemm2_output,
-        expert_weights,
-        expanded_idx_to_permuted_idx,
-        rms_norm_weight,
-        output,
-        ar_workspace=ar_workspace,
-    )
-
-
 def register() -> bool:
     if not enabled():
         return False
     if bed.enabled("fin2"):
-        bed.report(NAME, False, reason="exclusive with fin2 (same finalize op hook)")
+        bed.report(NAME, False, reason="exclusive with fin2 (same finalize op calls)")
         return False
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(T_SET, _after_set_workspace, HookType.AFTER)
     HookRegistry.register(T_TP, _around_forward_tp, HookType.AROUND)
-    HookRegistry.register(T_OP, _around_forward_cute_dsl, HookType.AROUND)
     bed.report(NAME, True, min_m=min_m(), max_m=max_m())
     return True

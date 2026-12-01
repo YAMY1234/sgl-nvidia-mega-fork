@@ -57,7 +57,7 @@ def _gpu_case(*, bs, graph_bs, vocab, seed):
     epi = dspark_verify.VerifyEpilogue(
         max_bs=8, verify_num_draft_tokens=STRIDE, device=dev, tp_sync=_tp_sync()
     )
-    epi.static_io[graph_bs] = io
+    epi.static_io[(graph_bs, io.hidden.data_ptr())] = io
     epi.begin_static_step(bs, armed=False)
     return io, sampler, epi
 
@@ -117,6 +117,94 @@ def _graph(epi, sampler, monkeypatch, rejection_noise=None):
 _FIELDS = ("correct_len", "bonus", "commit_lens", "new_seq_lens", "out_tokens")
 
 
+def test_cpu_region_keeps_each_verify_graphs_hidden(monkeypatch):
+    bs, hidden_size = 2, 8
+    logits = torch.zeros(bs * STRIDE, 4)
+    hiddens = [torch.full((bs * STRIDE, hidden_size), value) for value in (1.0, 2.0)]
+    seen = torch.zeros_like(hiddens[0])
+
+    def inject_target_hidden(*, target_hidden, commit_lens, **_):
+        live = commit_lens.repeat_interleave(STRIDE).view(-1, 1) > 0
+        seen.copy_(torch.where(live, target_hidden, seen))
+
+    epi = dspark_verify.VerifyEpilogue(
+        max_bs=bs,
+        verify_num_draft_tokens=STRIDE,
+        device="cpu",
+        tp_sync=_tp_sync(),
+        commit_ctx=dspark_verify.CommitContext(
+            draft_model=None,
+            block_pos_offsets=None,
+            resolve_req_to_token=None,
+            resolve_pool=lambda: SimpleNamespace(
+                set_swa_key_buffer_radix_fused_norm_rope=None
+            ),
+            kv_injector=SimpleNamespace(
+                swa_ring_size=None, inject_target_hidden=inject_target_hidden
+            ),
+        ),
+    )
+    epi.begin_static_step(bs, armed=False)
+
+    def accept(io, *, verify_lens, gate, gated, **_):
+        epi.commit_lens_buf.fill_(1)
+        return torch.minimum(epi.commit_lens_buf, verify_lens) * gate
+
+    monkeypatch.setattr(epi, "_accept_static_greedy", accept)
+    monkeypatch.setattr(sag, "sampling_accept_commit_lens", accept)
+    fb = SimpleNamespace(
+        batch_size=bs,
+        input_ids=torch.zeros(bs * STRIDE, dtype=torch.int64),
+        seq_lens=torch.ones(bs, dtype=torch.int64),
+        req_pool_indices=torch.arange(bs),
+        out_cache_loc=torch.zeros(bs * STRIDE, dtype=torch.int64),
+        positions=torch.zeros(bs * STRIDE, dtype=torch.int64),
+    )
+    with monkeypatch.context() as capture:
+        capture.setattr(torch.cuda, "is_available", lambda: True)
+        capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        for hidden in hiddens:
+            epi._static_epilogue(
+                SimpleNamespace(next_token_logits=logits, hidden_states=hidden), fb
+            )
+    assert set(epi.static_io) == {(bs, hidden.data_ptr()) for hidden in hiddens}
+    sampler = SimpleNamespace(
+        greedy_draft=True,
+        step_logits=None,
+        params=SimpleNamespace(temperatures=torch.ones(bs)),
+    )
+    region = sag.DsparkSamplingAcceptGraph(
+        epilogue=epi,
+        resolve_draft_sampler=lambda: sampler,
+        tp_sync=_tp_sync(),
+        block_verification=False,
+        device="cpu",
+    )
+
+    def capture_region(key, callback):
+        graph = SimpleNamespace(replay=callback)
+        region._graphs[key] = graph
+        return graph
+
+    monkeypatch.setattr(region, "_capture", capture_region)
+    for step in range(6):
+        hidden = hiddens[step % 2]
+        region.run(bs=bs, target_logits=logits, target_hidden=hidden)
+        assert torch.equal(seen, hidden), step
+    assert len(region._graphs) == 2
+    assert region.num_replays == 4
+    seen.fill_(-1)
+    assert (
+        region.run(bs=bs, target_logits=logits, target_hidden=hiddens[0].clone())
+        is None
+    )
+    assert (
+        region.run(bs=bs, target_logits=logits.clone(), target_hidden=hiddens[0])
+        is None
+    )
+    assert torch.equal(seen, torch.full_like(seen, -1))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("bs", [1, 3, 8])
 def test_replay_equals_eager_at_same_seed(monkeypatch, bs):
@@ -127,7 +215,7 @@ def test_replay_equals_eager_at_same_seed(monkeypatch, bs):
         torch.cuda.manual_seed(1234 + step)
         ref = _eager_reference(io, sampler, bs)
         torch.cuda.manual_seed(1234 + step)
-        out = graph.run(bs=bs, target_logits=io.logits)
+        out = graph.run(bs=bs, target_logits=io.logits, target_hidden=io.hidden)
         torch.cuda.synchronize()
         got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
         for name in _FIELDS:
@@ -148,7 +236,7 @@ def test_replay_survives_the_chain_buffers_growing(monkeypatch):
     graph = _graph(epi, sampler, monkeypatch)
     for step in range(2):  # eager warm-up, then capture + replay at capacity 1
         torch.cuda.manual_seed(4321 + step)
-        graph.run(bs=1, target_logits=io.logits)
+        graph.run(bs=1, target_logits=io.logits, target_hidden=io.hidden)
     dflash_utils._get_or_create_chain_verify_buffers(
         bs=8, draft_token_num=STRIDE, device=io.logits.device
     )
@@ -160,13 +248,47 @@ def test_replay_survives_the_chain_buffers_growing(monkeypatch):
         torch.cuda.manual_seed(4321 + step)
         ref = _eager_reference(io, sampler, 1)
         torch.cuda.manual_seed(4321 + step)
-        out = graph.run(bs=1, target_logits=io.logits)
+        out = graph.run(bs=1, target_logits=io.logits, target_hidden=io.hidden)
         torch.cuda.synchronize()
         got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)
     assert graph.num_replays == 3
     assert all(bool((s == -7).all()) for s in sentinels)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_injects_the_hidden_of_the_replayed_verify_graph(monkeypatch):
+    """Two verify graphs of one batch size share every input buffer and the logits."""
+    io, sampler, epi = _gpu_case(bs=2, graph_bs=2, vocab=512, seed=11)
+    graphs = [
+        msgspec.structs.replace(io, hidden=torch.full_like(io.hidden, value))
+        for value in (1.0, 2.0)
+    ]
+    epi.static_io = {(2, g.hidden.data_ptr()): g for g in graphs}
+    seen = torch.zeros_like(io.hidden)
+
+    def inject_target_hidden(*, target_hidden, **_):
+        seen.copy_(target_hidden)
+
+    epi.commit_ctx = dspark_verify.CommitContext(
+        draft_model=None,
+        block_pos_offsets=None,
+        resolve_pool=lambda: SimpleNamespace(
+            set_swa_key_buffer_radix_fused_norm_rope=None
+        ),
+        resolve_req_to_token=None,
+        kv_injector=SimpleNamespace(
+            swa_ring_size=None, inject_target_hidden=inject_target_hidden
+        ),
+    )
+    region = _graph(epi, sampler, monkeypatch)
+    for step in range(6):  # per graph: eager warm-up, capture + replay, replay
+        replayed = graphs[step % 2]
+        region.run(bs=2, target_logits=io.logits, target_hidden=replayed.hidden)
+        torch.cuda.synchronize()
+        assert torch.equal(seen, replayed.hidden), step
+    assert region.num_replays == 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -184,7 +306,7 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
     ref_noise = make_rejection_noise(1234, "cuda")
     for step in range(4):  # eager warm-up, capture + replay, then replays
         ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
-        out = graph.run(bs=bs, target_logits=io.logits)
+        out = graph.run(bs=bs, target_logits=io.logits, target_hidden=io.hidden)
         torch.cuda.synchronize()
         got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
         for name in _FIELDS:

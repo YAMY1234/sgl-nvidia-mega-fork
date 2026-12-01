@@ -94,7 +94,8 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         self.block_accept_lens_buf = torch.zeros(
             (max_bs,), dtype=torch.int32, device=device
         )
-        self.static_io = {}
+        # One batch size can have several verify graphs with distinct hidden outputs.
+        self.static_io: dict[tuple[int, int], StaticVerifyIO] = {}
         self.folds_engram_commit = False
 
     def _static_epilogue(self, out, forward_batch) -> None:
@@ -112,7 +113,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )
         if capturing:
-            self.static_io[bs] = io
+            self.static_io[(bs, io.hidden.data_ptr())] = io
         committed_engram = self.run_static(
             io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
         )

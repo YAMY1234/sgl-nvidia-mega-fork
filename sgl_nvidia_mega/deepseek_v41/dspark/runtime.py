@@ -754,7 +754,7 @@ SGLANG_READS = {
         "pp_size",
         "speculative_use_block_verification",
     ),
-    "srt/configs/model_config.py": ("uses_compressed_kv_attention",),
+    "srt/configs/model_config.py": ("uses_compressed_kv_attention", "hf_config"),
     "srt/environ.py": (
         "SGLANG_DSPARK_SIMULATE_FOLD",
         "SGLANG_SIMULATE_ACC_GREEDY",
@@ -799,6 +799,8 @@ SGLANG_READS = {
         "facts",
         "greedy",
         "truncates",
+        "temperatures",
+        "vocab_size",
     ),
     "srt/sampling/sampling_pipeline.py": (
         "adjust",
@@ -808,8 +810,21 @@ SGLANG_READS = {
         "plan_verify",
         "restrict_chain_accept_to_first_row",
     ),
-    "srt/sampling/verify_accept.py": ("VerifyAccept",),
-    "srt/speculative/dflash_info_v2.py": ("DFlashDraftInputV2",),
+    "srt/sampling/verify_accept.py": (
+        "VerifyAccept",
+        "correct_len",
+        "bonus",
+        "cap_trim_lens",
+        "commit_lens",
+        "new_seq_lens",
+        "out_tokens",
+    ),
+    "srt/speculative/dflash_info_v2.py": (
+        "DFlashDraftInputV2",
+        "bonus_tokens",
+        "nxt_kv_lens_cpu",
+        "create_idle_input",
+    ),
     "srt/speculative/draft_worker_common.py": ("build_block_pos_offsets",),
     "srt/speculative/dspark_components/dspark_draft.py": (
         "DraftProposal",
@@ -830,6 +845,8 @@ SGLANG_READS = {
         "begin_step",
         "observe_verify_step",
         "segment",
+        "DRAFT",
+        "TARGET_VERIFY",
     ),
     "srt/speculative/dspark_components/dspark_planner.py": (
         "alloc_verify_window",
@@ -837,6 +854,8 @@ SGLANG_READS = {
         "resolve_verify_token_budget",
         "schedule_layout",
         "should_run_compact",
+        "positions_2d",
+        "verify_cache_loc",
     ),
     "srt/speculative/dspark_components/dspark_verify.py": (
         "TargetVerifyExecutor",
@@ -848,9 +867,23 @@ SGLANG_READS = {
         "run_compact",
         "run_non_compact",
         "verify_epilogue",
+        "logits_output",
+        "begin_sim_bonus",
+        "folds_commit",
     ),
-    "srt/speculative/host_verify_tree.py": ("HostVerifyTree",),
-    "srt/speculative/spec_sampling_mask.py": ("SpeculativeSamplingMaskCapture",),
+    "srt/speculative/host_verify_tree.py": ("HostVerifyTree", "from_linear_chain"),
+    "srt/speculative/spec_sampling_mask.py": (
+        "SpeculativeSamplingMaskCapture",
+        "from_logits",
+        "build_output",
+    ),
+    "srt/mem_cache/kv/requests.py": ("req_to_token",),
+    "srt/model_executor/model_runner_components/ngram_embedding_manager.py": (
+        "engram_hasher",
+        "update_after_verify",
+    ),
+    "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
+    "srt/speculative/ragged_verify.py": ("verify_lens",),
 }
 SGLANG_OPTIONAL_READS = {
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py": (

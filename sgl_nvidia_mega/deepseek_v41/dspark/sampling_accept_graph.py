@@ -268,7 +268,7 @@ SGLANG_MOVED = {
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("graph_capture",),
     "srt/sampling/sampling_batch_info.py": ("SamplingFacts",),
-    "srt/sampling/verify_accept.py": ("ChainAccept",),
+    "srt/sampling/verify_accept.py": ("ChainAccept", "commit_lens"),
     "srt/speculative/dspark_components/dspark_draft.py": (
         "DraftBlockResult",
         "greedy_mask",
@@ -279,5 +279,9 @@ SGLANG_READS = {
         "params",
         "step_logits",
     ),
-    "srt/speculative/spec_tp_sync.py": ("SpecTpSync", "SpecTpSyncSite"),
+    "srt/speculative/spec_tp_sync.py": (
+        "SpecTpSync",
+        "SpecTpSyncSite",
+        "DSPARK_ACCEPT_SAMPLE",
+    ),
 }

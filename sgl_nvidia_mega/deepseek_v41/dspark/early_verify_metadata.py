@@ -165,4 +165,10 @@ SGLANG_READS = {
         "same_tensor_view",
     ),
     "srt/model_executor/runner/metadata_glue_graph.py": ("MetadataGlueGraph", "replay"),
+    "srt/model_executor/forward_batch_info.py": (
+        "positions",
+        "out_cache_loc",
+        "req_pool_indices",
+        "seq_lens",
+    ),
 }

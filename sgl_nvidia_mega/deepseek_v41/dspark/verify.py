@@ -460,13 +460,25 @@ SGLANG_READS = {
     "kernels/ops/speculative/dspark/dspark_accept.py": (
         "AcceptGreedy",
         "FinalizeAcceptLens",
+        "execute",
     ),
-    "kernels/ops/speculative/dspark/dspark_verify_window.py": ("BuildOutTokens",),
+    "kernels/ops/speculative/dspark/dspark_verify_window.py": (
+        "BuildOutTokens",
+        "execute",
+    ),
     "kernels/ops/speculative/dspark/simulated_bonus.py": (
         "simulated_bonus_partials_graph",
     ),
     "srt/managers/overlap_utils.py": ("new_seq_lens", "output_tokens"),
-    "srt/sampling/verify_accept.py": ("ChainAccept",),
+    "srt/sampling/verify_accept.py": (
+        "ChainAccept",
+        "correct_len",
+        "bonus",
+        "cap_trim_lens",
+        "commit_lens",
+        "new_seq_lens",
+        "out_tokens",
+    ),
     "srt/speculative/dspark_components/dspark_kv_inject.py": (
         "inject_target_hidden",
         "swa_ring_size",
@@ -504,6 +516,17 @@ SGLANG_READS = {
         "SpecTpSyncSite",
         "enabled",
         "sync",
+    ),
+    "srt/layers/engram.py": ("history",),
+    "srt/layers/logits_processor.py": ("hidden_states", "next_token_logits"),
+    "srt/model_executor/forward_batch_info.py": (
+        "input_ids",
+        "out_cache_loc",
+        "positions",
+        "req_pool_indices",
+        "seq_lens",
+        "seq_lens_cpu",
+        "batch_size",
     ),
 }
 SGLANG_OPTIONAL_READS = {"srt/models/inkling2_mtp.py": ("store_verify_commit",)}

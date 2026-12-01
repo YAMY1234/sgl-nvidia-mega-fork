@@ -385,7 +385,7 @@ SGLANG_READS = {
         "forward(aux_hidden_states)",
         "forward(logits_metadata)",
     ),
-    "srt/model_executor/forward_batch_info.py": ("forward_mode",),
+    "srt/model_executor/forward_batch_info.py": ("forward_mode", "batch_size"),
     "srt/model_executor/forward_mode.py": ("is_target_verify",),
     "srt/model_executor/model_runner.py": ("token_to_kv_pool",),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
@@ -396,4 +396,5 @@ SGLANG_READS = {
         "draft_model",
         "draft_model_runner",
     ),
+    "srt/managers/req.py": ("retraction_count",),
 }

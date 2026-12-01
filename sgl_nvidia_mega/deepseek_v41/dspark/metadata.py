@@ -401,8 +401,11 @@ SGLANG_READS = {
         "create_dsv41_candidate_graph_variants",
         "select_for_max_seq_len",
     ),
-    "srt/mem_cache/base_swa_memory_pool.py": ("swa_req_ring_size",),
-    "srt/model_executor/forward_mode.py": ("ForwardMode",),
+    "srt/mem_cache/base_swa_memory_pool.py": (
+        "swa_req_ring_size",
+        "translate_loc_from_full_to_swa",
+    ),
+    "srt/model_executor/forward_mode.py": ("ForwardMode", "TARGET_VERIFY"),
     "srt/model_executor/runner/metadata_glue_graph.py": (
         "MetadataGlueGraph",
         "forward_metadata",
@@ -422,7 +425,18 @@ SGLANG_READS = {
         "get_flags",
         "get_parallel",
     ),
-    "srt/speculative/ragged_verify.py": ("RaggedVerifyMode", "read_ragged_verify_mode"),
+    "srt/speculative/ragged_verify.py": (
+        "RaggedVerifyMode",
+        "read_ragged_verify_mode",
+        "STATIC",
+    ),
+    "srt/model_executor/forward_batch_info.py": (
+        "input_ids",
+        "out_cache_loc",
+        "req_pool_indices",
+        "seq_lens",
+        "seq_lens_cpu",
+    ),
 }
 SGLANG_OPTIONAL_READS = {
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
@@ -434,11 +448,9 @@ SGLANG_OPTIONAL_READS = {
         "buffer_registry",
         "buffers",
         "build_replay_view",
-        "capture_bs",
         "captured_req_width",
         "early_staged",
         "forward_batch",
-        "glue_key",
         "install_metadata",
         "key",
         "metadata_ready",

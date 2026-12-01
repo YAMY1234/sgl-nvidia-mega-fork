@@ -238,6 +238,10 @@ SGLANG_READS = {
         "AcceptGreedy",
         "AcceptSampling",
         "SelectMixedAccept",
+        "execute",
+        "correct_len",
+        "bonus",
+        "cap_trim_lens",
     ),
     "kernels/ops/speculative/dspark/sharded_accept_hip.py": (
         "accept_sampling_sharded",
@@ -247,6 +251,7 @@ SGLANG_READS = {
         "all_greedy",
         "any_greedy",
         "truncates",
+        "facts",
     ),
     "srt/speculative/dflash_info_v2.py": ("DFlashDraftInputV2",),
     "srt/speculative/dspark_components/dspark_draft.py": (
@@ -273,7 +278,7 @@ SGLANG_READS = {
         "verify_epilogue",
         "verify_num_draft_tokens",
     ),
-    "srt/speculative/ragged_verify.py": ("RaggedVerifyLayout",),
+    "srt/speculative/ragged_verify.py": ("RaggedVerifyLayout", "verify_lens"),
     "srt/speculative/spec_tp_sync.py": (
         "DSPARK_ACCEPT_GREEDY",
         "DSPARK_ACCEPT_SAMPLE",

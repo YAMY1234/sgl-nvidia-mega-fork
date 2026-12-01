@@ -42,10 +42,8 @@ SGLANG_READS = {
         "_draft_extend_for_decode",
     ),
     "srt/speculative/eagle_utils.py": ("_tree_accept",),
-    "srt/speculative/spec_utils.py": (
-        "generate_simulated_accept_index",
-        "build_grammar_vocab_mask",
-    ),
+    "srt/speculative/spec_utils.py": ("generate_simulated_accept_index",),
+    "srt/sampling/grammar_mask.py": ("build_grammar_vocab_mask",),
     "srt/speculative/host_verify_tree.py|srt/speculative/spec_utils.py": (
         "HostVerifyTree",
         "from_device",
@@ -380,7 +378,7 @@ def hooks():
                 around_override("spec_grammar_tree_from_device"),
             ),
             (
-                f"{_SPEC_UTILS}.build_grammar_vocab_mask",
+                "sglang.srt.sampling.grammar_mask.build_grammar_vocab_mask",
                 "AROUND",
                 around_override("spec_grammar_vocab_mask"),
             ),

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD: the simulated acceptance draw and the sim
+"""simulation draw-ahead: the simulated acceptance draw and the sim
 bonus seed move before the draft launch. They read only the server-seeded generator,
 the batch size and the request temperatures, so the ahead order writes exactly what
 the after-draft order wrote; with real acceptance the switch is inert."""
@@ -16,6 +16,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime as worker_mod
+from sgl_nvidia_mega.deepseek_v41.dspark.accept import VerifyExecutor
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
     VerifyEpilogue as DsparkVerifyEpilogue,
 )
@@ -86,6 +87,37 @@ def test_ahead_matches_after_draft():
     assert ahead == after
     assert len({s[0] for s in after}) > 1  # the draw really varies across steps
     assert w.num_sim_draws_ahead == steps
+
+
+def test_alternating_stock_and_plugin_keeps_one_simulation_sequence():
+    reference, stock, plugin = _worker(), _worker(), _worker()
+    shared = stock._verify_executor
+    plugin._verify_executor = VerifyExecutor(
+        target_worker=SimpleNamespace(
+            random_seed=1234,
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+                )
+            ),
+        ),
+        gamma=GAMMA,
+        verify_num_draft_tokens=GAMMA + 1,
+        model_runner=object(),
+        tp_sync=object(),
+        verify_epilogue=plugin._verify_executor.verify_epilogue,
+        simulate_acc_len=3.51,
+        simulated_correct_len=shared._simulated_correct_len,
+        simulated_acc_len_rng=shared._simulated_acc_len_rng,
+    )
+    for step in range(40):
+        temps = _temps(step)
+        reference._verify_executor.begin_simulated_step()
+        reference._verify_executor.verify_epilogue.begin_sim_bonus(BS, temps)
+        current = plugin if step % 2 else stock
+        info = None if temps is None else SimpleNamespace(temperatures=temps)
+        current._begin_simulated_step_ahead(bs=BS, simulate_bonus_sampling_info=info)
+        assert _snapshot(current) == _snapshot(reference)
 
 
 if __name__ == "__main__":

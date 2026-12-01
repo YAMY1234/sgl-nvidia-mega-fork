@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """CUDA graphs of the temperature-sampling verify accept of static DSpark decode steps
-(SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH).
+(sampling-accept graph).
 
 The static verify graph folds only the greedy accept (VerifyEpilogue). On an
 all-sampled step the rest ran eagerly after the replay: the draft and target softmax,
@@ -38,16 +38,16 @@ from typing import Optional
 
 import msgspec
 import torch
-from sglang.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
-from sglang.srt.speculative.dspark_components.dspark_verify import (
-    accept_draft_tokens,
-)
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
+from sgl_nvidia_mega.deepseek_v41.dspark.accept import accept_draft_tokens
+from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
+    RejectionNoise,
+)
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
     StaticVerifyIO,
     VerifyEpilogue,
@@ -263,7 +263,6 @@ SGLANG_MOVED = {
 }
 
 SGLANG_READS = {
-    "kernels/ops/speculative/dspark/blockwise_rejection.py": ("RejectionNoise",),
     "srt/distributed/parallel_state.py": ("graph_capture",),
     "srt/sampling/sampling_batch_info.py": ("SamplingFacts",),
     "srt/sampling/verify_accept.py": ("ChainAccept",),
@@ -277,6 +276,5 @@ SGLANG_READS = {
         "params",
         "step_logits",
     ),
-    "srt/speculative/dspark_components/dspark_verify.py": ("accept_draft_tokens",),
     "srt/speculative/spec_tp_sync.py": ("SpecTpSync", "SpecTpSyncSite"),
 }

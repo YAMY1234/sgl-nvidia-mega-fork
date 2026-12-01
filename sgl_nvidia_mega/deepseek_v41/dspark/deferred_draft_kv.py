@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Defers the draft KV store of a static verify's committed tokens to the next
-draft graph (SGLANG_DSPARK_DEFER_CONTEXT_KV).
+draft graph (deferred draft KV).
 
 The projection of the committed rows' target hidden forks onto a side stream at the
 target's logits processor, overlapping the LM head and the accept; the static
@@ -52,7 +52,7 @@ class DeferredDraftKVStore:
         self.state_slot = torch.zeros((rows,), dtype=torch.int64, device=device)
         # Host, set at the first staging: the injector writes a per-request SWA ring.
         self._with_state_slot = False
-        # SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE: stage() in one Triton launch.
+        # one-launch commit staging: stage() in one Triton launch.
         self._one_launch_stage = torch.device(device).type == "cuda"
         # Side streams and events, made at the first use.
         self._proj_stream: Optional[torch.cuda.Stream] = None
@@ -288,7 +288,7 @@ def maybe_build_deferred_draft_kv(
     target_built,
     draft_built,
 ) -> Optional[DeferredDraftKVStore]:
-    """SGLANG_DSPARK_DEFER_CONTEXT_KV: only where nothing moves or reads draft KV
+    """deferred draft KV: only where nothing moves or reads draft KV
     between a verify and the next draft forward but this worker's forwards."""
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_triton,
@@ -307,7 +307,7 @@ def maybe_build_deferred_draft_kv(
     )
     if refusal:
         logger.warning(
-            "SGLANG_DSPARK_DEFER_CONTEXT_KV refused, the draft KV store stays "
+            "deferred draft KV refused, the draft KV store stays "
             "in the verify graph: %s",
             refusal,
         )
@@ -386,6 +386,7 @@ SGLANG_READS = {
         "forward(logits_metadata)",
     ),
     "srt/model_executor/forward_batch_info.py": ("forward_mode",),
+    "srt/model_executor/forward_mode.py": ("is_target_verify",),
     "srt/model_executor/model_runner.py": ("token_to_kv_pool",),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/models/deepseek_v4_dspark.py": ("project_commit_kv", "store_commit_kv"),

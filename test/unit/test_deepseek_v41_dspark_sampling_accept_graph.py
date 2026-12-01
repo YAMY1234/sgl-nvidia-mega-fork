@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH: the captured sampling accept must equal the
+"""sampling-accept graph: the captured sampling accept must equal the
 eager one at the same generator state, and greedy / ineligible steps never route to it."""
 
 import contextlib
@@ -172,10 +172,10 @@ def test_replay_survives_the_chain_buffers_growing(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("bs", [3])
 def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
-    """SGLANG_OPT_DSV41_BLOCKWISE_REJECTION in the region: its draws depend only on (seed,
+    """blockwise rejection in the region: its draws depend only on (seed,
     device step counter, row, token), so a region replay equals the eager block-wise accept
     at the same counter; two noise objects from one seed advance once per step each."""
-    from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+    from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
         make_rejection_noise,
     )
 

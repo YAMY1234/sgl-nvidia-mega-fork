@@ -422,41 +422,9 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "dc302d50a8dfa8f2",
     "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "b8c3ee8e69c47163",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "a040c2fabc3a2966",
 }
 
-SGLANG_READS = {
-    "kernels/ops/embeddings/engram_hash.py": ("engram_commit_history",),
-    "kernels/ops/sampling/__init__.py": ("argmax",),
-    "kernels/ops/speculative/dspark/dspark_accept.py": (
-        "AcceptGreedy",
-        "FinalizeAcceptLens",
-    ),
-    "kernels/ops/speculative/dspark/dspark_verify_window.py": ("BuildOutTokens",),
-    "kernels/ops/speculative/dspark/simulated_bonus.py": (
-        "simulated_bonus_partials_graph",
-    ),
-    "srt/sampling/verify_accept.py": ("ChainAccept",),
-    "srt/speculative/dspark_components/dspark_verify.py": (
-        "DsparkVerifyEpilogue",
-        "_draft_folds_static_commit",
-        "_sim_bonus_args",
-        "_simulated_rows",
-        "folds_static_commit",
-        "read_accept",
-        "sample_simulated_bonus",
-        "sim_bonus",
-        "simulate_fold",
-        "simulated_correct_len",
-    ),
-    "srt/speculative/spec_tp_sync.py": (
-        "DSPARK_ACCEPT_GRAPH",
-        "DSPARK_ACCEPT_SAMPLE",
-        "SpecTpSync",
-        "SpecTpSyncSite",
-        "enabled",
-        "sync",
-    ),
-}
 
 SGLANG_MOVED_TO = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "VerifyEpilogue._static_epilogue",
@@ -470,4 +438,59 @@ SGLANG_MOVED_TO = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "VerifyEpilogue._accept",
     "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "build_chain_accept",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "VerifyEpilogue._scatter_future_relay",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "VerifyEpilogue.__init__",
 }
+
+SGLANG_READS = {
+    "kernels/ops/embeddings/engram_hash.py": ("engram_commit_history",),
+    "kernels/ops/sampling/__init__.py": ("argmax",),
+    "kernels/ops/speculative/dspark/dspark_accept.py": (
+        "AcceptGreedy",
+        "FinalizeAcceptLens",
+    ),
+    "kernels/ops/speculative/dspark/dspark_verify_window.py": ("BuildOutTokens",),
+    "kernels/ops/speculative/dspark/simulated_bonus.py": (
+        "simulated_bonus_partials_graph",
+    ),
+    "srt/managers/overlap_utils.py": ("new_seq_lens", "output_tokens"),
+    "srt/sampling/verify_accept.py": ("ChainAccept",),
+    "srt/speculative/dspark_components/dspark_kv_inject.py": (
+        "inject_target_hidden",
+        "swa_ring_size",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py": (
+        "DsparkVerifyEpilogue",
+        "_draft_folds_static_commit",
+        "_sim_bonus_args",
+        "_simulated_rows",
+        "bonus_buf",
+        "cap_trim_lens_buf",
+        "commit_ctx",
+        "commit_lens_buf",
+        "correct_len_buf",
+        "folds_static_commit",
+        "gamma",
+        "inject_gate_buf",
+        "max_bs",
+        "new_seq_lens_buf",
+        "out_tokens_buf",
+        "read_accept",
+        "sample_simulated_bonus",
+        "sim_bonus",
+        "sim_seed_buf",
+        "sim_temperatures_buf",
+        "simulate_fold",
+        "simulated_correct_len",
+        "stride",
+        "verify_lens_buf",
+    ),
+    "srt/speculative/spec_tp_sync.py": (
+        "DSPARK_ACCEPT_GRAPH",
+        "DSPARK_ACCEPT_SAMPLE",
+        "SpecTpSync",
+        "SpecTpSyncSite",
+        "enabled",
+        "sync",
+    ),
+}
+SGLANG_OPTIONAL_READS = {"srt/models/inkling2_mtp.py": ("store_verify_commit",)}

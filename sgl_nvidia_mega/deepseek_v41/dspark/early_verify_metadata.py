@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Target-verify attention metadata staged during the draft forward
-(SGLANG_OPT_DSV41_TARGET_METADATA_EARLY).
+(early verify metadata).
 
 The verify inputs the metadata reads (positions, write locations, seq lens and
 req pool indices) are final once the decode head has run. ``stage``, which the host
@@ -161,7 +161,8 @@ SGLANG_MOVED = {
 SGLANG_READS = {
     "srt/model_executor/cuda_graph_buffer_registry.py": (
         "CudaGraphBufferRegistry",
+        "copy_slots",
         "same_tensor_view",
     ),
-    "srt/model_executor/runner/metadata_glue_graph.py": ("MetadataGlueGraph",),
+    "srt/model_executor/runner/metadata_glue_graph.py": ("MetadataGlueGraph", "replay"),
 }

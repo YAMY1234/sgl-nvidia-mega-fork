@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: verify inputs and their metadata glue
+"""early verify metadata: verify inputs and their metadata glue
 graph staged on a side stream beside the draft graph (waiting only for the head), and
 the runner gating that keeps every other configuration and variant on the main path."""
 

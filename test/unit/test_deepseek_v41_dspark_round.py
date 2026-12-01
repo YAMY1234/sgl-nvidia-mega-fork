@@ -235,12 +235,24 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
     assert logits.hidden_states is None
 
 
-def test_binding_constructs_the_runtime_with_only_declared_worker_reads(monkeypatch):
+@pytest.mark.parametrize(
+    "device, widths, reason",
+    [
+        ("cpu", (3, 6), "CUDA graphs are unavailable"),
+        ("cuda", (), "the target build covers none of the configured graph widths"),
+    ],
+)
+@pytest.mark.parametrize("simulate", [False, True])
+def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
+    monkeypatch, device, widths, reason, simulate
+):
     names = runtime.DSPARK_BINDINGS
+    scalar = torch.zeros(1, dtype=torch.int64) if simulate else None
+    rng = torch.Generator().manual_seed(7) if simulate else None
     target_runner = NS(model_config=NS(hf_text_config=NS(model_type="deepseek_v41")))
     target = NS(model_runner=target_runner, random_seed=7)
     worker = NS(
-        device="cpu",
+        device=device,
         gamma=2,
         verify_num_draft_tokens=3,
         _target_worker=target,
@@ -254,7 +266,10 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(monkeypa
         _observers=object(),
         _observe_acceptance=lambda **kw: None,
         _commit_target_mamba_states_after_verify=lambda **kw: None,
-        _verify_executor=NS(commit_hidden=lambda **kw: None),
+        _verify_executor=NS(
+            commit_hidden=lambda **kw: None, _simulated_acc_len_rng=rng
+        ),
+        _simulated_correct_len=scalar,
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
     )
@@ -269,10 +284,22 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(monkeypa
     monkeypatch.setattr(
         runtime, "get_spec", lambda: NS(speculative_use_block_verification=False)
     )
-    with runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(0):
+    monkeypatch.setattr(runtime, "make_rejection_noise", lambda *a: None)
+    monkeypatch.setattr(
+        runtime, "build_block_pos_offsets", lambda **kw: torch.arange(3)
+    )
+    monkeypatch.setattr(
+        runtime,
+        "MetadataState",
+        Mock(side_effect=AssertionError("unserved build claimed metadata")),
+    )
+    with runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(2 if simulate else 0):
         obj = runtime.DSparkRuntime(
-            host.DSparkBinding(worker, names), NS(widths=(3, 6))
+            host.DSparkBinding(worker, names), NS(widths=widths)
         )
     assert not obj.admission.batch_sizes
-    assert obj._build_refusal == "CUDA graphs are unavailable"
+    assert obj._build_refusal == reason
+    assert obj._metadata is None
     assert not hasattr(worker, "_metadata")
+    assert obj._simulated_correct_len is scalar
+    assert obj._verify_executor._simulated_acc_len_rng is rng

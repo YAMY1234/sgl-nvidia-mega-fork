@@ -34,6 +34,7 @@ def _phase(monkeypatch):
     )
     monkeypatch.setattr(metadata, "get_parallel", lambda: NS(attn_cp_size=1))
     backend = NS(
+        max_kv_len=8192,
         is_draft_runner=False,
         needs_cpu_seq_lens=False,
         trtllm_attn=False,
@@ -195,3 +196,21 @@ def test_post_fold_scatter_uses_the_explicit_lease():
     epi._scatter_future_relay(torch.tensor([3, 1]), 2)
     assert relay.new_seq_lens.tolist() == [-1, 12, -1, 8, -1]
     assert relay.output_tokens.tolist() == [-1, 22, -1, 21, -1]
+
+
+def test_a_draft_without_the_join_offer_keeps_its_own_forward(monkeypatch):
+    monkeypatch.setattr(
+        metadata, "create_dsv41_candidate_graph_variants", lambda *a: None
+    )
+    draft = object()
+    state = metadata.MetadataState(
+        device="cpu",
+        target_runner=object(),
+        draft_built=draft,
+        captured_req_width=3,
+        unified_kv=False,
+        host_metadata=False,
+    )
+    assert state.draft_built is draft
+    assert state.draft_fork is None
+    assert state.inputs_ready is None

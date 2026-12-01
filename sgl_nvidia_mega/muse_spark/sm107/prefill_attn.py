@@ -80,7 +80,11 @@ SGLANG_READS = {
 # the path ``_around_extend`` predicts. The hooks take none of its sliding-window, fmha_v2, CP or FP8 mixed-batch paths and
 # pass the context call SGLang's own arguments (a call over part of the batch fails the row check).
 SGLANG_MIRRORS = {
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": "4e969397e09f4fed",
+    # sgl-project/sglang#53489 folds ENCODER_ONLY verify; this hook admits only EXTEND/MIXED.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend.forward_extend": (
+        "4e969397e09f4fed",
+        "aa94a9eec637b17c",
+    ),
 }
 
 

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """CPU coverage of captured snapshots, phase order, joins and relay ownership."""
 
+import gc
+import weakref
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -13,6 +15,10 @@ if not hasattr(host, "GraphMetadataView"):
     pytest.skip("SGLang has no DSpark metadata phase view", allow_module_level=True)
 
 from sgl_nvidia_mega.deepseek_v41.dspark import metadata
+from sgl_nvidia_mega.deepseek_v41.dspark.runtime import DSparkRuntime
+from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
+    DsparkSamplingAcceptGraph,
+)
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import VerifyEpilogue
 
 
@@ -241,3 +247,150 @@ def test_a_draft_without_the_join_offer_keeps_its_own_forward(monkeypatch):
     assert state.draft_built is draft
     assert state.draft_fork is None
     assert state.inputs_ready is None
+
+
+def test_recapture_releases_old_runner_buffers_and_keeps_live_graphs(monkeypatch):
+    from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+        release_decode_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+
+    class CpuGraph:
+        def __init__(self, source, output):
+            self.source, self.output = source, output
+
+        def replay(self):
+            self.output.copy_(self.source)
+
+    _, _, template = _phase(monkeypatch)
+    state = object.__new__(metadata.MetadataState)
+    state.device, state.host_metadata, state.early = "cpu", False, None
+    state.targets, state.target_buckets = {}, {}
+    obj = object.__new__(DSparkRuntime)
+    obj._metadata = state
+    obj.graph_owners = owners = host.GraphOwnerRegistry()
+    epi = object.__new__(VerifyEpilogue)
+    epi.stride, epi.static_io, epi.future_relay = 3, {}, object()
+    epi.inject_gate_buf = torch.ones(1, dtype=torch.int32)
+    epi.run_static = lambda *a, **kw: False
+    obj._verify_epilogue = epi
+    region = obj._sampling_accept_graph = DsparkSamplingAcceptGraph(
+        epilogue=epi,
+        resolve_draft_sampler=lambda: None,
+        tp_sync=None,
+        block_verification=False,
+        device="cpu",
+    )
+    owners.set_owner_factory("target", obj._target_owner)
+
+    def capture(bs, value):
+        runner = object.__new__(DecodeCudaGraphRunner)
+        runner.model_runner = NS(is_draft_worker=False)
+        runner._dspark_graph_owners = owners
+        runner.captured_req_width = 3
+        runner.buffers = NS(out_cache_loc=torch.full((bs * 3 + 6,), value))
+        runner.buffer_registry = object()
+        backend = runner.backend = object.__new__(FullCudaGraphBackend)
+        backend._cuda_graph_runner = runner
+        backend._graphs, backend._outputs, backend._capture_inputs = {}, {}, {}
+        backend._output_buffer = backend._pool = None
+        key = runner._dspark_graph_key(bs)
+        fb = NS(
+            batch_size=bs,
+            input_ids=torch.zeros(bs * 3, dtype=torch.int64),
+            seq_lens=torch.ones(bs, dtype=torch.int64),
+            req_pool_indices=torch.arange(bs),
+            out_cache_loc=runner.buffers.out_cache_loc[: bs * 3],
+            positions=torch.arange(bs * 3),
+            seq_lens_cpu=None,
+        )
+        view = runner._graph_metadata_view(
+            fb,
+            raw_bs=bs,
+            bs=bs,
+            num_tokens=bs * 3,
+            attention_variant="candidate_filtered",
+            in_capture=True,
+        )
+        phase = runner._graph_metadata_phase(key, template.backend, fb, view)
+        adapter = owners.select(key).metadata
+        adapter.capture(phase, lambda: None)
+        output = NS(
+            next_token_logits=torch.zeros(bs * 3, 4),
+            hidden_states=torch.full((bs * 3, 4), float(value)),
+        )
+        with monkeypatch.context() as capturing:
+            capturing.setattr(torch.cuda, "is_available", lambda: True)
+            capturing.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            epi._static_epilogue(output, fb)
+        owners.captured(key, output.hidden_states)
+        backend._outputs[key] = output
+        backend._capture_inputs[key] = fb
+        seen = torch.zeros_like(fb.out_cache_loc)
+        adapter.glue._states[key] = {
+            "graph": CpuGraph(fb.out_cache_loc, seen),
+            "meta": [(adapter._builder, adapter._captured)],
+        }
+        region_key = (
+            bs,
+            output.next_token_logits.data_ptr(),
+            output.hidden_states.data_ptr(),
+            0,
+            0,
+        )
+        region._warmed_up.add(region_key)
+        region._graphs[region_key] = CpuGraph(fb.out_cache_loc, seen)
+        refs = (
+            weakref.ref(runner),
+            weakref.ref(runner.buffers.out_cache_loc),
+            weakref.ref(output.hidden_states),
+        )
+        return runner, key, refs, seen
+
+    other, other_key, other_refs, other_seen = capture(4, 19)
+    old, old_key, old_refs, _ = capture(2, 1)
+    retired = []
+    for value in (2, 3, 4):
+        new, key, refs, seen = capture(2, value)
+        assert len(state.target_buckets[(2, "candidate_filtered")]) == 2
+        release_decode_cuda_graph(decode_runner=old, eager_runner=object())
+        retired.append(old_refs)
+        del old
+        gc.collect()
+        assert all(ref() is None for generation in retired for ref in generation), (
+            "retired runner, private inputs or hidden output is still retained"
+        )
+        assert old_key not in state.targets
+        assert not owners.can_replay(old_key, owner="plugin")
+        assert len(state.target_buckets[(2, "candidate_filtered")]) == 1
+
+        owners.reset()  # Flushing requests must keep both runners' live graphs.
+        assert owners.can_replay(key, owner="plugin")
+        assert owners.can_replay(other_key, owner="plugin")
+        state.targets[key].glue.replay(key)
+        state.targets[other_key].glue.replay(other_key)
+        assert seen.tolist() == [value] * 6
+        assert other_seen.tolist() == [19] * 12
+        seen.zero_()
+        other_seen.zero_()
+        for graph in region._graphs.values():
+            graph.replay()
+        assert seen.tolist() == [value] * 6
+        assert other_seen.tolist() == [19] * 12
+        assert all(ref() is not None for ref in other_refs)
+        assert len(epi.static_io) == len(region._graphs) == len(region._warmed_up) == 2
+        old, old_key, old_refs = new, key, refs
+        del new
+
+    release_decode_cuda_graph(decode_runner=old, eager_runner=object())
+    release_decode_cuda_graph(decode_runner=other, eager_runner=object())
+    del old, other
+    gc.collect()
+    assert all(ref() is None for ref in (*old_refs, *other_refs))
+    assert not state.targets and not state.target_buckets
+    assert not epi.static_io and not region._graphs and not region._warmed_up

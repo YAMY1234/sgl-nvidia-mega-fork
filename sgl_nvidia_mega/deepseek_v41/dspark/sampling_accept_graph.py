@@ -161,6 +161,12 @@ class DsparkSamplingAcceptGraph:
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
+    def release_static_io(self, retired: set[tuple[int, int]]) -> None:
+        keys = [key for key in self._warmed_up if (key[0], key[2]) in retired]
+        for key in keys:
+            self._graphs.pop(key, None)
+            self._warmed_up.remove(key)
+
     def run(
         self, *, bs: int, target_logits: torch.Tensor, target_hidden: torch.Tensor
     ) -> Optional[ChainAccept]:

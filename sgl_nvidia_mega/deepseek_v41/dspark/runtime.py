@@ -248,8 +248,22 @@ class DSparkRuntime:
         return GraphOwner(
             "plugin",
             self._verify_epilogue.capture_hook,
-            TargetMetadataAdapter(self._metadata),
+            TargetMetadataAdapter(
+                self._metadata, release_graph=self._release_target_graph
+            ),
         )
+
+    def _release_target_graph(self, phase):
+        # Staged inputs are private per target runner, including all its views.
+        storage = phase.runner.buffers.out_cache_loc.untyped_storage().data_ptr()
+        retired = {
+            key
+            for key, io in self._verify_epilogue.static_io.items()
+            if io.out_cache_loc.untyped_storage().data_ptr() == storage
+        }
+        self._sampling_accept_graph.release_static_io(retired)
+        for key in retired:
+            del self._verify_epilogue.static_io[key]
 
     def _draft_owner(self, key):
         return GraphOwner(
@@ -895,6 +909,7 @@ SGLANG_OPTIONAL_READS = {
         "admits",
         "pull",
         "reserve_inputs",
+        "release_runner",
         "set_owner_factory",
         "start_round",
         "stock_tail",

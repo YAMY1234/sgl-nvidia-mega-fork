@@ -106,8 +106,9 @@ class _MetadataBuilder:
 
 
 class TargetMetadataAdapter(GraphMetadataPhaseAdapter):
-    def __init__(self, state):
+    def __init__(self, state, *, release_graph=None):
         self.state = state
+        self._release_graph = release_graph
         self.enabled = False
         self.early_variant = False
         self._phase = None
@@ -212,7 +213,25 @@ class TargetMetadataAdapter(GraphMetadataPhaseAdapter):
     def reset(self):
         if self.state.early is not None:
             self.state.early.discard()
+
+    def release(self, key):
+        phase = self._phase
+        if phase is None:
+            return
+        self.reset()
+        self.state.targets.pop(key, None)
+        bucket = (phase.runner.padded_bs, phase.runner.attention_variant)
+        matches = self.state.target_buckets.get(bucket)
+        if matches is not None and self in matches:
+            matches.remove(self)
+            if not matches:
+                del self.state.target_buckets[bucket]
+        if self._release_graph is not None:
+            self._release_graph(phase)
         self.glue.reset()
+        self.glue = None
+        self._phase = self._captured = self._builder = None
+        self.enabled = self.early_variant = False
 
 
 class DraftMetadataAdapter(GraphMetadataPhaseAdapter):
@@ -253,6 +272,12 @@ class DraftMetadataAdapter(GraphMetadataPhaseAdapter):
     def reset(self):
         if self.fork is not None:
             self.fork.join()
+
+    def release(self, key):
+        self.reset()
+        if self.state.draft_fork is self.fork:
+            self.state.draft_fork = None
+        self.fork = None
 
 
 class MetadataState:

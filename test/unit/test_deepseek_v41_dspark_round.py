@@ -103,7 +103,7 @@ def test_capture_chooses_one_tail_per_role():
     obj.graph_owners = host.GraphOwnerRegistry()
     tail = Mock()
     obj.graph_owners.set_stock_tail("draft", tail)
-    obj._verify_epilogue = NS(capture_hook=Mock())
+    obj._verify_epilogue = NS(capture_hook=Mock(), future_relay=object())
     target = obj._target_owner(None)
     draft = obj._draft_owner(None)
     assert target.name == draft.name == "plugin"
@@ -303,3 +303,160 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
     assert not hasattr(worker, "_metadata")
     assert obj._simulated_correct_len is scalar
     assert obj._verify_executor._simulated_acc_len_rng is rng
+
+
+@pytest.mark.parametrize("simulate_fold", [False, True])
+def test_scheduler_allocates_pools_before_the_first_target_owner(
+    monkeypatch, simulate_fold
+):
+    from sglang.srt.layers.attention.dsv4 import unified_kv_gate
+
+    from sgl_nvidia_mega.deepseek_v41.dspark import deferred_draft_kv
+
+    class Runner(NS):
+        def __getattribute__(self, name):
+            if (
+                name
+                in {
+                    "req_to_token_pool",
+                    "token_to_kv_pool",
+                    "attn_backend",
+                    "decode_cuda_graph_runner",
+                    "prefill_cuda_graph_runner",
+                }
+                and not self.ready
+            ):
+                raise AssertionError(f"runtime construction read {name} before init")
+            return super().__getattribute__(name)
+
+    def cpu_allocation(allocate):
+        def call(*args, **kwargs):
+            return allocate(*args, **(kwargs | {"device": "cpu"}))
+
+        return call
+
+    for name in ("arange", "zeros", "ones", "empty"):
+        monkeypatch.setattr(torch, name, cpu_allocation(getattr(torch, name)))
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 3))
+    parallel = NS(attn_dp_enabled=False, pp_size=1, tp_rank=0)
+    monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(deferred_draft_kv, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(
+        runtime,
+        "get_exec",
+        lambda: NS(
+            graph=NS(cuda_graph_config=NS(decode=NS(bs=[1, 2]))),
+            overlap=NS(enable_two_batch_overlap=False),
+        ),
+    )
+    monkeypatch.setattr(
+        runtime, "get_spec", lambda: NS(speculative_use_block_verification=False)
+    )
+    monkeypatch.setattr(runtime, "is_unified_kv_triton", lambda: False)
+    monkeypatch.setattr(unified_kv_gate, "is_unified_kv_triton", lambda: False)
+    monkeypatch.setattr(
+        deferred_draft_kv,
+        "get_memory",
+        lambda: NS(
+            enable_unified_memory=False,
+            enable_hierarchical_cache=False,
+            hicache_storage_backend=None,
+        ),
+    )
+    monkeypatch.setattr(
+        deferred_draft_kv, "get_disagg", lambda: NS(disaggregation_mode="null")
+    )
+    monkeypatch.setattr(host, "megakernel_agree", Mock())
+    draft_built = NS(can_join_before_kv_write=True)
+    monkeypatch.setattr(runtime, "built_megakernel", lambda model: draft_built)
+    text_config = NS(
+        model_type="deepseek_v41",
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=2,
+        candidate_block_size=64,
+        compress_ratios=[1, 2],
+        index_topk=4,
+    )
+    runners = [
+        Runner(
+            ready=False,
+            req_to_token_pool=None,
+            token_to_kv_pool=None,
+            attn_backend=None,
+            decode_cuda_graph_runner=None,
+            prefill_cuda_graph_runner=None,
+            model_config=NS(
+                hf_text_config=text_config,
+                hf_config=NS(architectures=["DeepseekV4ForCausalLMDSpark"]),
+            ),
+            spec_algorithm=NS(is_dspark=lambda: True),
+            is_draft_worker=is_draft,
+            device="cuda",
+            gpu_id=0,
+            lora_manager=None,
+        )
+        for is_draft in (False, True)
+    ]
+    target_runner, draft_runner = runners
+    worker = NS(
+        device="cuda",
+        gamma=2,
+        verify_num_draft_tokens=3,
+        _target_worker=NS(model_runner=target_runner, random_seed=7),
+        model_runner=target_runner,
+        draft_model_runner=draft_runner,
+        draft_model=torch.nn.Linear(1, 1),
+        _kv_injector=object(),
+        _tp_sync=NS(enabled=lambda site: False),
+        _draft_context=nullcontext,
+        _verify_planner=NS(mode_value="static"),
+        _observers=object(),
+        _observe_acceptance=lambda **kw: None,
+        _commit_target_mamba_states_after_verify=lambda **kw: None,
+        _verify_executor=NS(
+            commit_hidden=lambda **kw: None,
+            _simulated_acc_len_rng=torch.Generator().manual_seed(7),
+        ),
+        _simulated_correct_len=torch.zeros(1, dtype=torch.int64),
+        _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
+        _draft_sampler=None,
+    )
+    binding = host.DSparkBinding(worker, runtime.DSPARK_BINDINGS)
+    lease = Mock(wraps=binding._lease_relay)
+    monkeypatch.setattr(binding, "_lease_relay", lease)
+    with (
+        runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(2),
+        runtime.envs.SGLANG_DSPARK_SIMULATE_FOLD.override(simulate_fold),
+    ):
+        obj = runtime.DSparkRuntime(
+            binding, NS(widths=(3, 6), supports_dspark_projection=True)
+        )
+    assert obj.admission.batch_sizes == frozenset({1, 2})
+    assert obj._metadata.early is not None
+    assert obj._deferred_draft_kv is not None
+    assert obj._verify_epilogue.simulate_fold is simulate_fold
+    assert obj._verify_epilogue.future_relay is None
+    assert not obj._verify_epilogue._post_fold
+    lease.assert_not_called()
+
+    for runner in runners:
+        runner.req_to_token_pool = NS(req_to_token=torch.empty((5, 16)))
+        runner.token_to_kv_pool = object()
+        runner.attn_backend = object()
+        runner.ready = True
+    lease.assert_not_called()
+    key = host.GraphKey(1, "target", ("size", 1), "candidate_filtered")
+    owner = obj.graph_owners.select(key)
+    assert owner.tail == obj._verify_epilogue.capture_hook
+    assert obj._verify_epilogue.future_relay is binding.future_relay
+    assert binding.future_relay.new_seq_lens.shape == (5,)
+    assert obj._verify_epilogue._post_fold
+    lease.assert_called_once_with()
+    obj.graph_owners.select(key)
+    obj.graph_owners.select(
+        host.GraphKey(1, "target", ("size", 2), "candidate_unfiltered")
+    )
+    obj.graph_owners.select(host.GraphKey(2, "draft", ("size", 1)))
+    lease.assert_called_once_with()

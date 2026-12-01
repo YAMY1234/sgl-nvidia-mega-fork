@@ -200,9 +200,8 @@ class DSparkRuntime:
                 device=self.device,
                 tp_sync=self._tp_sync,
                 simulated_correct_len=self._simulated_correct_len,
-                simulate_fold=True,
+                simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 deferred_draft_kv=self._deferred_draft_kv,
-                future_relay=pull("relay_lease")(),
                 commit_ctx=CommitContext(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -235,6 +234,11 @@ class DSparkRuntime:
         )
 
     def _target_owner(self, key):
+        # The constructor runs before request/KV pool allocation. Lease only
+        # once the first target graph is selected, before capture starts.
+        if self._verify_epilogue.future_relay is None:
+            self._verify_epilogue.future_relay = self._binding.pull("relay_lease")()
+            self._verify_epilogue._post_fold = True
         return GraphOwner(
             "plugin",
             self._verify_epilogue.capture_hook,
@@ -743,7 +747,12 @@ SGLANG_READS = {
         "speculative_use_block_verification",
     ),
     "srt/configs/model_config.py": ("uses_compressed_kv_attention",),
-    "srt/environ.py": ("SGLANG_SIMULATE_ACC_GREEDY", "SGLANG_SIMULATE_ACC_LEN", "envs"),
+    "srt/environ.py": (
+        "SGLANG_DSPARK_SIMULATE_FOLD",
+        "SGLANG_SIMULATE_ACC_GREEDY",
+        "SGLANG_SIMULATE_ACC_LEN",
+        "envs",
+    ),
     "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel",),
     "srt/layers/attention/dsv4/unified_kv_gate.py": ("is_unified_kv_triton",),
     "srt/layers/logits_processor.py": (

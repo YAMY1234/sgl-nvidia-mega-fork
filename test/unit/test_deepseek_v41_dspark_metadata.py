@@ -380,6 +380,7 @@ def test_recapture_releases_old_runner_buffers_and_keeps_live_graphs(monkeypatch
         other_seen.zero_()
         for graph in region._graphs.values():
             graph.replay()
+        del graph
         assert seen.tolist() == [value] * 6
         assert other_seen.tolist() == [19] * 12
         assert all(ref() is not None for ref in other_refs)

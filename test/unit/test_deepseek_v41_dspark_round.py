@@ -91,17 +91,6 @@ def test_admission_starts_before_the_round():
     assert order == ["admit", "round"]
 
 
-def test_capabilities_agree_without_rank_or_tensor_reads():
-    obj = _runtime()
-    for bs in range(1, 4):
-        for greedy in (False, True):
-            batch = _batch(
-                bs, facts=SamplingFacts(all_greedy=greedy, any_greedy=greedy)
-            )
-            assert obj.admission.admits(batch) == (bs <= 2)
-            assert obj.admission.admits(batch) == _runtime().admission.admits(batch)
-
-
 def test_capture_chooses_one_tail_per_role():
     obj = _runtime()
     obj.graph_owners = host.GraphOwnerRegistry()

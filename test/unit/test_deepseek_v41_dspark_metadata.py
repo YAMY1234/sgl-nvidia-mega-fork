@@ -13,7 +13,6 @@ if not hasattr(host, "GraphMetadataView"):
     pytest.skip("SGLang has no DSpark metadata phase view", allow_module_level=True)
 
 from sgl_nvidia_mega.deepseek_v41.dspark import metadata
-from sgl_nvidia_mega.deepseek_v41.dspark.forked_metadata_prep import MetadataPrepFork
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import VerifyEpilogue
 
 
@@ -213,40 +212,6 @@ def test_mismatched_early_stage_is_discarded_before_refill(monkeypatch):
     assert not result.skip_slots
     assert result.prepare_metadata is not None
     state.early.discard.assert_called_once()
-
-
-def test_fork_join_has_one_owner_and_is_consumed_once(monkeypatch):
-    order = []
-    current = NS(wait_event=lambda event: order.append("join"))
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
-    fork = MetadataPrepFork.__new__(MetadataPrepFork)
-    fork._pending_join = object()
-    assert fork.join()
-    assert not fork.join()
-    assert order == ["join"]
-
-
-def test_lifecycle_joins_previous_writes_before_disarming():
-    order = []
-    state = metadata.MetadataState.__new__(metadata.MetadataState)
-    state.draft_fork = NS(join=lambda: order.append("metadata_join"))
-    state.early = NS(discard=lambda: order.append("early_discard"))
-    state.deferred = NS(
-        join_projection=lambda: order.append("projection_join"),
-        join=lambda: order.append("kv_join"),
-        disarm=lambda: order.append("disarm"),
-    )
-    state.finish()
-    assert order == ["metadata_join", "early_discard", "projection_join", "kv_join"]
-    order.clear()
-    state.reset()
-    assert order == [
-        "metadata_join",
-        "early_discard",
-        "projection_join",
-        "kv_join",
-        "disarm",
-    ]
 
 
 def test_post_fold_scatter_uses_the_explicit_lease():

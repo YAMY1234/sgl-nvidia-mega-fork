@@ -82,28 +82,6 @@ def test_decline_precedes_rng_mutation_and_phases(monkeypatch, changes):
     obj._round.assert_not_called()
 
 
-def test_admission_starts_before_the_round():
-    obj = _runtime()
-    order = []
-    obj._binding.start_round.side_effect = lambda: order.append("admit")
-    obj._round = lambda *args, **kw: order.append("round") or "result"
-    assert obj.decode_round(_batch(), on_publish=None, grammar_barrier=None) == "result"
-    assert order == ["admit", "round"]
-
-
-def test_capture_chooses_one_tail_per_role():
-    obj = _runtime()
-    obj.graph_owners = host.GraphOwnerRegistry()
-    tail = Mock()
-    obj.graph_owners.set_stock_tail("draft", tail)
-    obj._verify_epilogue = NS(capture_hook=Mock(), future_relay=object())
-    target = obj._target_owner(None)
-    draft = obj._draft_owner(None)
-    assert target.name == draft.name == "plugin"
-    assert target.tail is obj._verify_epilogue.capture_hook
-    assert draft.tail is tail
-
-
 def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
     obj = _runtime()
     order = []

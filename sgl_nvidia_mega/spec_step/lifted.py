@@ -23,6 +23,7 @@ from sgl_nvidia_mega.spec_step.ops import draft_extend_tail
 SGLANG_READS = {
     "srt/layers/dp_attention.py": ("is_dp_attention_enabled",),
     "srt/layers/logits_processor.py": ("gather_vocab_shard",),
+    "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy", "need_min_p"),
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
     "srt/speculative/eagle_utils.py": (
         "_PACKED_VERIFY_BCAST",
@@ -312,7 +313,7 @@ def _tree_accept(
             top_k_renorm_prob,
             top_p_renorm_prob,
         )
-        if sampling_info.need_min_p_sampling:
+        if sampling_info.facts.need_min_p:
             target_probs = min_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(

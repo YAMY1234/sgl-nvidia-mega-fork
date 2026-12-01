@@ -56,11 +56,11 @@ logger = logging.getLogger(__name__)
 
 SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": (
-        "c137363b2bb43a42",
-        "a8c992b6ec63bb7f",
+        "9c00c770af836b0e",
+        "9e4450416d90c8c9",
     ),
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "c46daa5fb47faa75",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "677aed8688637f51",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._begin_simulated_step_ahead": "3141f778ed2b500c",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._stage_target_verify_metadata": "e3e47239f023fda1",
@@ -352,8 +352,8 @@ class DSparkRuntime:
         if in_graph is not None:
             return in_graph
         # Both truncations added back: the cutoff's cap_trim_lens, and the
-        # first-row-only cut, which shortens commit_lens but not correct_len.
-        return accept.correct_len + 1 + accept.cap_trim_lens
+        # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
+        return accept.num_correct_drafts + 1 + accept.cap_trim_lens
 
     def _round(self, batch, *, on_publish, grammar_barrier):
         if batch.spec_info is None:
@@ -476,9 +476,7 @@ class DSparkRuntime:
 
         # Must stay ahead of the target verify launch below.
         host_tree = (
-            HostVerifyTree.from_linear_chain(verify_ids_2d)
-            if verify.needs_host_tree
-            else None
+            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
         fold_eligible = (
@@ -614,7 +612,7 @@ class DSparkRuntime:
             self.model_runner.ngram_embedding_manager.update_after_verify(
                 verify_ids_2d=verify_ids_2d,
                 req_pool_indices=batch.req_pool_indices,
-                commit_lens=accept.commit_lens,
+                accept_lens=accept.accept_lens,
             )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -626,14 +624,14 @@ class DSparkRuntime:
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
             )
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
         )
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
         self._publish_acceptance(
@@ -648,7 +646,7 @@ class DSparkRuntime:
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
+            commit_lens=accept.accept_lens,
         )
 
         folded_commit = graph_accept and (
@@ -664,7 +662,7 @@ class DSparkRuntime:
                     hidden_strided=hidden_strided,
                     verify_window=verify_window,
                     logits_output=logits_output,
-                    commit_lens=accept.commit_lens,
+                    commit_lens=accept.accept_lens,
                     bs=bs,
                     run_compact=run_compact,
                 )
@@ -685,10 +683,10 @@ class DSparkRuntime:
             draft_block=draft_block,
             sampling_info=sampling_info,
             facts=verify.facts,
-            correct_len=accept.correct_len,
+            num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus,
-            commit_lens=accept.commit_lens,
+            bonus_tokens=accept.bonus_tokens,
+            accept_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
@@ -697,8 +695,8 @@ class DSparkRuntime:
 
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
             block_accept_lens=self._block_accept_lens(
                 accept=accept, folded_accept=graph_accept, bs=bs
             ),
@@ -818,12 +816,12 @@ SGLANG_READS = {
         "plan_verify",
     ),
     "srt/sampling/verify_accept.py": (
-        "correct_len",
-        "bonus",
+        "num_correct_drafts",
+        "bonus_tokens",
         "cap_trim_lens",
-        "commit_lens",
+        "accept_lens",
         "new_seq_lens",
-        "out_tokens",
+        "tokens",
     ),
     "srt/speculative/dflash_info_v2.py": (
         "DFlashDraftInputV2",
@@ -877,7 +875,7 @@ SGLANG_READS = {
         "begin_sim_bonus",
         "folds_commit",
     ),
-    "srt/speculative/host_verify_tree.py": ("HostVerifyTree", "from_linear_chain"),
+    "srt/speculative/host_verify_tree.py": ("HostVerifyTree", "from_block"),
     "srt/speculative/spec_sampling_mask.py": (
         "SpeculativeSamplingMaskCapture",
         "from_logits",

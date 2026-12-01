@@ -39,7 +39,7 @@ import msgspec
 import torch
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
@@ -50,7 +50,7 @@ from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
     StaticVerifyIO,
     VerifyEpilogue,
-    build_chain_accept,
+    build_block_accept,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,7 +109,7 @@ def sampling_accept_commit_lens(
     if epilogue.simulated_correct_len is not None:
         bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
         bonus_logits = None
-    commit_lens = build_chain_accept(
+    commit_lens = build_block_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=cap_trim_lens,
@@ -123,7 +123,7 @@ def sampling_accept_commit_lens(
         target_logits=bonus_logits,
         out=epilogue.read_accept(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
-    ).commit_lens
+    ).accept_lens
     if not gated:
         return None
     return torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
@@ -169,7 +169,7 @@ class DsparkSamplingAcceptGraph:
 
     def run(
         self, *, bs: int, target_logits: torch.Tensor, target_hidden: torch.Tensor
-    ) -> Optional[ChainAccept]:
+    ) -> Optional[BlockAccept]:
         """This step's accept through the region, or None when the step must take the
         eager path. Reads only host state every TP rank holds identically."""
         if self.disabled:
@@ -264,9 +264,9 @@ class DsparkSamplingAcceptGraph:
 
 # The plugin includes sglang#52529; these digests still identify the host originals.
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": "600a416821a27906",
+    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": "b1d885e4b6890aa0",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.__init__": "fc7bb6ed0c2ac3bf",
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.run": "5c184bc9e0a11bc2",
+    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.run": "7a767e1820db1bf8",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph._run": "3ea83b9c13b112b0",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph._capture": "7ee1d558281f4102",
 }
@@ -274,7 +274,7 @@ SGLANG_MOVED = {
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("graph_capture",),
     "srt/sampling/sampling_batch_info.py": ("SamplingFacts",),
-    "srt/sampling/verify_accept.py": ("ChainAccept", "commit_lens"),
+    "srt/sampling/verify_accept.py": ("BlockAccept", "accept_lens"),
     "srt/speculative/dspark_components/dspark_draft.py": (
         "DraftBlockResult",
         "greedy_mask",

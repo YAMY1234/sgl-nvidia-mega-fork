@@ -84,7 +84,7 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
         verify_num_draft_tokens=STRIDE,
         rejection_noise=rejection_noise,
     )
-    return dspark_verify.build_chain_accept(
+    return dspark_verify.build_block_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=trim,
@@ -114,7 +114,68 @@ def _graph(epi, sampler, monkeypatch, rejection_noise=None):
     )
 
 
-_FIELDS = ("correct_len", "bonus", "commit_lens", "new_seq_lens", "out_tokens")
+_FIELDS = (
+    "num_correct_drafts",
+    "bonus_tokens",
+    "accept_lens",
+    "new_seq_lens",
+    "tokens",
+)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("gate_value", [0, 1])
+def test_cpu_sampling_region_writes_block_accept(monkeypatch, gated, gate_value):
+    bs, width = 2, 3
+    candidates = torch.tensor([[7, 2, 3], [8, 4, 5]])
+    io = dspark_verify.StaticVerifyIO(
+        candidates=candidates,
+        logits=torch.zeros(bs * width, 10),
+        hidden=torch.zeros(bs * width, 4),
+        seq_lens=torch.tensor([10, 20]),
+        req_pool_indices=torch.arange(bs),
+        out_cache_loc=torch.zeros(bs * width, dtype=torch.int64),
+        positions=torch.arange(bs * width),
+    )
+    epi = dspark_verify.VerifyEpilogue(
+        max_bs=bs, verify_num_draft_tokens=width, device="cpu", tp_sync=_tp_sync()
+    )
+    sampler = SimpleNamespace(
+        greedy_draft=True,
+        params=SimpleNamespace(
+            greedy_mask=torch.zeros(bs, dtype=torch.bool),
+            temperatures=torch.ones(bs, 1),
+        ),
+    )
+    # CPU stand-in for the sampled accept kernel; finalization and buffer writes
+    # run unchanged, including the BlockAccept returned by the real epilogue.
+    monkeypatch.setattr(
+        sag,
+        "accept_draft_tokens",
+        lambda **kw: (torch.tensor([1, 0]), torch.tensor([6, 9]), torch.tensor([0, 1])),
+    )
+    lengths = sag.sampling_accept_commit_lens(
+        io,
+        verify_lens=torch.tensor([3, 0]),
+        gate=torch.tensor([gate_value], dtype=torch.int32),
+        gated=gated,
+        draft_sampler=sampler,
+        epilogue=epi,
+        tp_sync=_tp_sync(),
+        block_verification=False,
+        rejection_noise=None,
+    )
+    accept = epi.read_accept(bs)
+    assert accept.num_correct_drafts.tolist() == [1, 0]
+    assert accept.bonus_tokens.tolist() == [6, 9]
+    assert accept.accept_lens.tolist() == [2, 1]
+    assert accept.new_seq_lens.tolist() == [12, 21]
+    assert accept.tokens.tolist() == [[2, 6, 0], [9, 0, 0]]
+    assert epi.read_block_accept_lens(bs).tolist() == [2, 2]
+    if gated:
+        assert lengths.tolist() == [2 * gate_value, 0]
+    else:
+        assert lengths is None
 
 
 def test_cpu_region_keeps_each_verify_graphs_hidden(monkeypatch):

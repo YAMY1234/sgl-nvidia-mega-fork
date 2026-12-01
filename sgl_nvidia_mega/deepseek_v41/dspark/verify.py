@@ -20,7 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import BuildOutT
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
 )
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     _simulated_rows,
@@ -306,9 +306,9 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             cutoff_verify_lens=cutoff_verify_lens,
         )
         if self.simulate_fold:
-            # Before the TP broadcast in build_chain_accept: every rank commits rank 0's draw.
+            # Before the TP broadcast in build_block_accept: every rank commits rank 0's draw.
             bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
-        accept = build_chain_accept(
+        accept = build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -323,10 +323,10 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
-        return accept.commit_lens
+        return accept.accept_lens
 
 
-def build_chain_accept(
+def build_block_accept(
     *,
     correct_len: torch.Tensor,
     bonus: torch.Tensor,
@@ -341,11 +341,11 @@ def build_chain_accept(
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
-    out: Optional[ChainAccept] = None,
+    out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
-) -> ChainAccept:
+) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
-    ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
+    ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
     if simulated_correct_len is not None:
@@ -388,24 +388,24 @@ def build_chain_accept(
         verify_num_draft_tokens=verify_num_draft_tokens,
         gamma=gamma,
     )
-    accept = ChainAccept(
-        correct_len=correct_len,
-        bonus=bonus,
+    accept = BlockAccept(
+        num_correct_drafts=correct_len,
+        bonus_tokens=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
-        commit_lens=finalized.commit_lens,
+        accept_lens=finalized.commit_lens,
         new_seq_lens=finalized.new_seq_lens,
-        out_tokens=out_tokens,
+        tokens=out_tokens,
     )
     if out is not None:
-        out.correct_len.copy_(accept.correct_len)
-        out.bonus.copy_(accept.bonus)
+        out.num_correct_drafts.copy_(accept.num_correct_drafts)
+        out.bonus_tokens.copy_(accept.bonus_tokens)
         out.cap_trim_lens.copy_(accept.cap_trim_lens)
-        out.commit_lens.copy_(accept.commit_lens)
+        out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)
-        out.out_tokens.copy_(accept.out_tokens)
+        out.tokens.copy_(accept.tokens)
         if block_accept_lens_out is not None:
             torch.add(
-                accept.commit_lens, accept.cap_trim_lens, out=block_accept_lens_out
+                accept.accept_lens, accept.cap_trim_lens, out=block_accept_lens_out
             )
         return out
     return accept
@@ -424,12 +424,12 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "16a7931956b861d3",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": (
-        "dc302d50a8dfa8f2",
-        "de954e1a77c02bc7",
+        "548c220dd6ed45c5",
+        "905049bcb76573a4",
     ),
-    "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": (
-        "b8c3ee8e69c47163",
-        "346f9ca744f7eb29",
+    "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": (
+        "925202fcb72151e3",
+        "4d2e19e1422d14bc",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": (
@@ -449,7 +449,7 @@ SGLANG_MOVED_TO = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "VerifyEpilogue._commit_engram_history",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "VerifyEpilogue.read_block_accept_lens",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "VerifyEpilogue._accept",
-    "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "build_chain_accept",
+    "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": "build_block_accept",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "VerifyEpilogue._scatter_future_relay",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "VerifyEpilogue.__init__",
 }
@@ -471,13 +471,13 @@ SGLANG_READS = {
     ),
     "srt/managers/overlap_utils.py": ("new_seq_lens", "output_tokens"),
     "srt/sampling/verify_accept.py": (
-        "ChainAccept",
-        "correct_len",
-        "bonus",
+        "BlockAccept",
+        "num_correct_drafts",
+        "bonus_tokens",
         "cap_trim_lens",
-        "commit_lens",
+        "accept_lens",
         "new_seq_lens",
-        "out_tokens",
+        "tokens",
     ),
     "srt/speculative/dspark_components/dspark_kv_inject.py": (
         "inject_target_hidden",

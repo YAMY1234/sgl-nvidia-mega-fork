@@ -98,11 +98,11 @@ def test_verify_step_commits_round_data(
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
     from sglang.srt.sampling.sampling_batch_info import (
-        ProcessorEntry,
+        ProcessorRows,
         SamplingBatchInfo,
     )
     from sglang.srt.sampling.sampling_pipeline import VerifyStep
-    from sglang.srt.sampling.verify_accept import ChainAccept
+    from sglang.srt.sampling.verify_accept import BlockAccept
 
     class FirstRowProcessor(CustomLogitProcessor):
         supports_row_prefix = False
@@ -119,13 +119,13 @@ def test_verify_step_commits_round_data(
     static_commit = torch.tensor([2, 1], dtype=torch.int32)
     static_seq = torch.tensor([7, 8])
     static_bonus = torch.tensor([99, 98])
-    accept = ChainAccept(
-        out_tokens=candidates,
-        correct_len=torch.tensor([1, 0]),
+    accept = BlockAccept(
+        tokens=candidates,
+        num_correct_drafts=torch.tensor([1, 0]),
         cap_trim_lens=torch.zeros(bs, dtype=torch.int32),
-        commit_lens=static_commit,
+        accept_lens=static_commit,
         new_seq_lens=static_seq,
-        bonus=static_bonus,
+        bonus_tokens=static_bonus,
     )
     draft_input = runtime.DFlashDraftInputV2.create_idle_input(device="cpu")
     draft_input.nxt_kv_lens_cpu = None
@@ -157,14 +157,13 @@ def test_verify_step_commits_round_data(
             all_greedy=True, any_greedy=True, custom_logit_processor=True
         )
         batch.sampling_info.custom_params = [{}, None]
-        batch.sampling_info.custom_logit_processor = {
-            0: ProcessorEntry(FirstRowProcessor(), [0], torch.tensor([0]))
-        }
+        batch.sampling_info.custom_logit_processors = [
+            ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
+        ]
     verify = VerifyStep(
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
-        watermark_full_mask=False,
     )
     obj.device, obj.gamma, obj.verify_num_draft_tokens = "cpu", width - 1, width
     obj._block_pos_offsets = torch.arange(width)
@@ -177,7 +176,7 @@ def test_verify_step_commits_round_data(
     kv = torch.zeros_like(hidden)
     obj.model_runner = NS(
         ngram_embedding_manager=NS(
-            update_after_verify=lambda **kw: engram_lens.copy_(kw["commit_lens"])
+            update_after_verify=lambda **kw: engram_lens.copy_(kw["accept_lens"])
         )
     )
     obj._proposer = NS(
@@ -326,7 +325,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _verify_executor=NS(
             commit_hidden=lambda **kw: None, _simulated_acc_len_rng=rng
         ),
-        _simulated_correct_len=scalar,
+        _simulated_num_correct_drafts=scalar,
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
     )
@@ -493,7 +492,7 @@ def test_scheduler_allocates_pools_before_the_first_target_owner(
             commit_hidden=lambda **kw: None,
             _simulated_acc_len_rng=torch.Generator().manual_seed(7),
         ),
-        _simulated_correct_len=torch.zeros(1, dtype=torch.int64),
+        _simulated_num_correct_drafts=torch.zeros(1, dtype=torch.int64),
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
     )

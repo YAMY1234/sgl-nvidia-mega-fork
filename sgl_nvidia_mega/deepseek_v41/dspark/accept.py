@@ -17,7 +17,7 @@ from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
     accept_sampling_sharded,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
@@ -32,7 +32,7 @@ from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
 )
-from sgl_nvidia_mega.deepseek_v41.dspark.verify import build_chain_accept
+from sgl_nvidia_mega.deepseek_v41.dspark.verify import build_block_accept
 
 logger = logging.getLogger(__name__)
 _blockwise_rejection_noted = False
@@ -166,7 +166,7 @@ class VerifyExecutor(TargetVerifyExecutor):
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
-    ) -> ChainAccept:
+    ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
@@ -197,7 +197,7 @@ class VerifyExecutor(TargetVerifyExecutor):
             if greedy_bonus
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
-        return build_chain_accept(
+        return build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -222,8 +222,8 @@ SGLANG_MOVED = {
         "bd49e45c33cdf883",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:TargetVerifyExecutor.accept_and_finalize": (
-        "9b88a81ac05b01f5",
-        "245144b54b2f3daf",
+        "ea0601fded343e97",
+        "34f114536d789c3e",
     ),
 }
 
@@ -232,7 +232,7 @@ SGLANG_MOVED_TO = {
 }
 
 SGLANG_READS = {
-    "srt/sampling/verify_accept.py": ("ChainAccept",),
+    "srt/sampling/verify_accept.py": ("BlockAccept",),
     "srt/models/dspark.py": ("gather", "start", "width"),
     "kernels/ops/speculative/dspark/dspark_accept.py": (
         "AcceptGreedy",

@@ -28,6 +28,10 @@ from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 
 from sgl_nvidia_mega.deepseek_v41.dspark.protocol import DSPARK_BINDINGS, DSPARK_GUARDS
+from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
+    DsparkSamplingAcceptGraph,
+)
+from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpilogue
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +90,9 @@ SGLANG_OPTIONAL_READS = {
 }
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "be231931137782e2"
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "be231931137782e2",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "c46daa5fb47faa75",
 }
 
 
@@ -173,11 +179,42 @@ class DSparkRuntime:
         )
         self.admission = DSparkAdmission(batch_sizes=widths, sampled_batch_sizes=widths)
         if not self._build_refusal:
+            self._verify_epilogue = VerifyEpilogue(
+                max_bs=max(self._capture_bs),
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                device=self.device,
+                tp_sync=self._tp_sync,
+                simulated_correct_len=self._simulated_correct_len,
+                simulate_fold=True,
+                commit_ctx=CommitContext(
+                    draft_model=self.draft_model,
+                    block_pos_offsets=self._block_pos_offsets,
+                    resolve_pool=lambda: self.draft_model_runner.token_to_kv_pool,
+                    resolve_req_to_token=lambda: (
+                        self.model_runner.req_to_token_pool.req_to_token
+                    ),
+                    kv_injector=self._kv_injector,
+                    resolve_engram_hasher=lambda: (
+                        self.model_runner.ngram_embedding_manager.engram_hasher
+                    ),
+                ),
+            )
+            self._verify_executor.verify_epilogue = self._verify_epilogue
+            self._sampling_accept_graph = DsparkSamplingAcceptGraph(
+                epilogue=self._verify_epilogue,
+                resolve_draft_sampler=self._resolve_draft_sampler,
+                tp_sync=self._tp_sync,
+                block_verification=get_spec().speculative_use_block_verification,
+                device=self.device,
+            )
+        if not self._build_refusal:
             self.graph_owners.set_owner_factory("target", self._target_owner)
             self.graph_owners.set_owner_factory("draft", self._draft_owner)
 
     def _target_owner(self, key):
-        return GraphOwner("plugin", None, GraphMetadataPhaseAdapter())
+        return GraphOwner(
+            "plugin", self._verify_epilogue.capture_hook, GraphMetadataPhaseAdapter()
+        )
 
     def _draft_owner(self, key):
         return GraphOwner(
@@ -216,13 +253,41 @@ class DSparkRuntime:
     def reset_cache(self):
         pass
 
-    def _sampling_graph_eligible(self, **kwargs):
-        return False
+    def _sampling_graph_eligible(
+        self,
+        *,
+        proposal_folded: bool,
+        sampling_info,
+        simulate_bonus_sampling_info,
+    ) -> bool:
+        """An all-sampled static step the sampling-accept region reproduces exactly."""
+        return (
+            self._sampling_accept_graph is not None
+            and proposal_folded
+            and self._verify_planner.mode_value == "static"
+            and not sampling_info.facts.any_greedy
+            and not sampling_info.facts.truncates
+            and not sampling_info.facts.edits_logits
+            # A simulated bonus is drawn in the region from this batch's temperatures.
+            and (
+                simulate_bonus_sampling_info is None
+                or simulate_bonus_sampling_info is sampling_info
+            )
+        )
 
     def _future_relay_in_graph(self, **kwargs):
         return None
 
-    def _block_accept_lens(self, *, accept, folded_accept, bs):
+    def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
+        in_graph = (
+            self._verify_epilogue.read_block_accept_lens(bs)
+            if folded_accept and self._verify_epilogue is not None
+            else None
+        )
+        if in_graph is not None:
+            return in_graph
+        # Both truncations added back: the cutoff's cap_trim_lens, and the
+        # first-row-only cut, which shortens commit_lens but not correct_len.
         return accept.correct_len + 1 + accept.cap_trim_lens
 
     def _round(self, batch, *, on_publish, grammar_barrier):

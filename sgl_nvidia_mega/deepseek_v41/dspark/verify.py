@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Static verify accept, Engram commit and draft KV commit owned by the round."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+import msgspec
+import torch
+from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
+from sglang.kernels.ops.sampling import argmax
+from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+    AcceptGreedy,
+    FinalizeAcceptLens,
+)
+from sglang.kernels.ops.speculative.dspark.dspark_verify_window import BuildOutTokens
+from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+    simulated_bonus_partials_graph,
+)
+from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    DsparkVerifyEpilogue,
+    _simulated_rows,
+    sample_simulated_bonus,
+)
+from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+
+from sgl_nvidia_mega.deepseek_v41.dspark.kernels.static_accept_tail import (
+    static_accept_tail,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CommitContext:
+    draft_model: object
+    block_pos_offsets: torch.Tensor
+    resolve_pool: object
+    resolve_req_to_token: object
+    kv_injector: object
+    resolve_engram_hasher: object = None
+
+
+class StaticVerifyIO(msgspec.Struct, frozen=True):
+    """A static verify graph's input and output tensors for one captured batch size."""
+
+    candidates: torch.Tensor
+    logits: torch.Tensor
+    hidden: torch.Tensor
+    seq_lens: torch.Tensor
+    req_pool_indices: torch.Tensor
+    out_cache_loc: torch.Tensor
+    positions: torch.Tensor
+
+
+class VerifyEpilogue(DsparkVerifyEpilogue):
+    def __init__(
+        self,
+        *,
+        max_bs,
+        verify_num_draft_tokens,
+        device,
+        tp_sync,
+        commit_ctx=None,
+        simulated_correct_len=None,
+        simulate_fold=False,
+        fused_accept_tail=True,
+        deferred_draft_kv=None,
+        future_relay=None,
+    ):
+        super().__init__(
+            max_bs=max_bs,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            device=device,
+            tp_sync=tp_sync,
+            commit_ctx=commit_ctx,
+            simulated_correct_len=simulated_correct_len,
+            simulate_fold=simulate_fold,
+        )
+        self._fused_accept_tail = bool(fused_accept_tail) and not tp_sync.enabled(
+            SpecTpSyncSite.DSPARK_ACCEPT_GRAPH
+        )
+        self._accept_tail_logged = set()
+        self.deferred_draft_kv = deferred_draft_kv
+        self.future_relay = future_relay
+        self._post_fold = future_relay is not None
+        self.gated_commit_lens_buf = torch.zeros(
+            (max_bs,), dtype=torch.int32, device=device
+        )
+        self.block_accept_lens_buf = torch.zeros(
+            (max_bs,), dtype=torch.int32, device=device
+        )
+        self.static_io = {}
+        self.folds_engram_commit = False
+
+    def _static_epilogue(self, out, forward_batch) -> None:
+        bs = forward_batch.batch_size
+        io = StaticVerifyIO(
+            candidates=forward_batch.input_ids.view(bs, self.stride),
+            logits=out.next_token_logits,
+            hidden=out.hidden_states,
+            seq_lens=forward_batch.seq_lens,
+            req_pool_indices=forward_batch.req_pool_indices,
+            out_cache_loc=forward_batch.out_cache_loc,
+            positions=forward_batch.positions,
+        )
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if capturing:
+            self.static_io[bs] = io
+        committed_engram = self.run_static(
+            io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
+        )
+        if committed_engram and capturing:
+            self.folds_engram_commit = True
+
+    def run_static(
+        self, io: StaticVerifyIO, *, accept, gate: torch.Tensor, kv_projected=False
+    ) -> bool:
+        """Run ``accept`` into the accept buffers, then the commits gated by ``gate``;
+        returns whether the engram history was committed."""
+        bs = io.candidates.shape[0]
+        verify_lens = self.verify_lens_buf[:bs]
+        folds = self.folds_static_commit
+        gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
+        # Both accept branches leave the ungated commit lengths in commit_lens_buf.
+        committed_engram = self._commit_engram_history(
+            io.candidates,
+            io.req_pool_indices,
+            self.commit_lens_buf[:bs],
+            verify_lens,
+            gate,
+        )
+        if self._post_fold:
+            self._scatter_future_relay(io.req_pool_indices, bs)
+        if not folds:
+            return committed_engram
+        if self._draft_folds_static_commit:
+            self.commit_ctx.draft_model.store_verify_commit(
+                req_pool_indices=io.req_pool_indices,
+                verify_hidden=io.hidden,
+                commit_lens=self.commit_lens_buf[:bs],
+                stride=self.stride,
+                valid=gated_commit_lens > 0,
+            )
+        cache_loc = io.out_cache_loc
+        state_slot = None
+        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+            state_slot = (
+                io.req_pool_indices.view(-1, 1)
+                .expand(bs, self.stride)
+                .reshape(-1)
+                .contiguous()
+            )
+        deferred_draft_kv = self.deferred_draft_kv
+        if deferred_draft_kv is not None and (
+            kv_projected or deferred_draft_kv.join_projection()
+        ):
+            deferred_draft_kv.stage(
+                cache_loc=cache_loc,
+                positions=io.positions,
+                commit_lens=gated_commit_lens,
+                state_slot=state_slot,
+            )
+            return committed_engram
+        self.commit_ctx.kv_injector.inject_target_hidden(
+            target_hidden=io.hidden,
+            cache_loc=cache_loc,
+            cache_loc_2d=cache_loc.view(bs, self.stride),
+            positions=io.positions,
+            commit_lens=gated_commit_lens,
+            state_slot=state_slot,
+        )
+        return committed_engram
+
+    def _accept_static_greedy(
+        self, io: StaticVerifyIO, *, verify_lens, gate, gated: bool
+    ) -> Optional[torch.Tensor]:
+        bs = io.candidates.shape[0]
+        if self._fused_accept_tail:
+            gated_commit_lens = self._static_accept_tail(
+                candidates=io.candidates,
+                logits=io.logits,
+                seq_lens=io.seq_lens,
+                verify_lens=verify_lens,
+                gated=gated,
+            )
+            block = self.read_block_accept_lens(bs)
+            if block is not None:
+                # The static tail never cap-trims (it writes cap_trim_lens 0).
+                block.copy_(self.commit_lens_buf[:bs])
+            return gated_commit_lens
+        commit_lens = self._accept(
+            candidates=io.candidates,
+            logits=io.logits,
+            draft_tokens=io.candidates[:, 1:].contiguous(),
+            seq_lens=io.seq_lens,
+        )
+        # Same staged locations as target verify; padded and fallback rows skip KV.
+        return (
+            torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
+            if gated
+            else None
+        )
+
+    def engram_history(self) -> Optional[torch.Tensor]:
+        """The engram history the static epilogue commits into, or None."""
+        if self.commit_ctx is None or self.commit_ctx.resolve_engram_hasher is None:
+            return None
+        hasher = self.commit_ctx.resolve_engram_hasher()
+        return None if hasher is None else hasher.history
+
+    def _static_accept_tail(
+        self, *, candidates, logits, seq_lens, verify_lens, gated: bool
+    ) -> Optional[torch.Tensor]:
+        """The greedy ``_accept`` and gated commit lengths in one launch; under
+        simulate_fold the bonus select runs in the tail."""
+        bs = candidates.shape[0]
+        # Under simulate_fold the tail does not read the argmax; it still runs as served.
+        target_predict = argmax(logits).view(-1)
+        bonus_parts = None
+        if self.simulate_fold:
+            bonus_parts = (
+                *simulated_bonus_partials_graph(**self._sim_bonus_args(logits, bs)),
+                logits.shape[1],
+            )
+        self._log_accept_tail(bs)
+        static_accept_tail(
+            candidates=candidates,
+            target_predict=target_predict,
+            seq_lens=seq_lens,
+            verify_lens=verify_lens,
+            gate=self.inject_gate_buf,
+            correct_len_out=self.correct_len_buf,
+            bonus_out=self.bonus_buf,
+            cap_trim_lens_out=self.cap_trim_lens_buf,
+            commit_lens_out=self.commit_lens_buf,
+            new_seq_lens_out=self.new_seq_lens_buf,
+            out_tokens_out=self.out_tokens_buf,
+            simulated_correct_len=self.simulated_correct_len,
+            bonus_parts=bonus_parts,
+            gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
+        )
+        return self.gated_commit_lens_buf[:bs] if gated else None
+
+    def _log_accept_tail(self, bs: int) -> None:
+        """Once per captured batch size, from the branch that launches the kernel."""
+        if (
+            bs in self._accept_tail_logged
+            or not torch.cuda.is_available()
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        self._accept_tail_logged.add(bs)
+        logger.info(
+            "DSpark verify graph bs=%d: fused accept tail (bonus=%s)",
+            bs,
+            "sim-fold" if self.simulate_fold else "argmax",
+        )
+
+    def _commit_engram_history(
+        self, candidates, req_pool_indices, commit_lens, verify_lens, gate
+    ) -> bool:
+        """The post-verify engram history commit, gated per row: padded rows
+        (verify_lens 0) and steps the graph does not commit (gate 0) are skipped."""
+        history = self.engram_history()
+        if history is None:
+            return False
+        engram_commit_history(
+            history,
+            candidates,
+            req_pool_indices,
+            commit_lens,
+            live_rows=verify_lens,
+            gate=gate,
+        )
+        return True
+
+    def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
+        """commit_lens + cap_trim_lens from the in-graph accept, or None."""
+        if self.block_accept_lens_buf is None:
+            return None
+        return self.block_accept_lens_buf[:bs]
+
+    def _accept(
+        self, *, candidates, logits, draft_tokens, seq_lens, cutoff_verify_lens=None
+    ) -> torch.Tensor:
+        bs = candidates.shape[0]
+        correct_len, bonus, cap_trim_lens = AcceptGreedy.execute(
+            candidates=candidates,
+            target_logits=logits,
+            verify_num_draft_tokens=self.stride,
+            cutoff_verify_lens=cutoff_verify_lens,
+        )
+        if self.simulate_fold:
+            # Before the TP broadcast in build_chain_accept: every rank commits rank 0's draw.
+            bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
+        accept = build_chain_accept(
+            correct_len=correct_len,
+            bonus=bonus,
+            cap_trim_lens=cap_trim_lens,
+            prefix_lens=seq_lens[:bs],
+            draft_tokens=draft_tokens,
+            gamma=self.gamma,
+            verify_num_draft_tokens=self.stride,
+            tp_sync=self._tp_sync,
+            sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
+            simulated_correct_len=self.simulated_correct_len,
+            target_logits=None if self.simulate_fold else logits,
+            out=self.read_accept(bs),
+            block_accept_lens_out=self.read_block_accept_lens(bs),
+        )
+        return accept.commit_lens
+
+
+def build_chain_accept(
+    *,
+    correct_len: torch.Tensor,
+    bonus: torch.Tensor,
+    cap_trim_lens: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    tp_sync: SpecTpSync,
+    sync_site: SpecTpSyncSite,
+    simulated_correct_len: Optional[torch.Tensor] = None,
+    target_logits: Optional[torch.Tensor] = None,
+    simulate_bonus_sampling_info=None,
+    simulated_bonus_seed: Optional[int] = None,
+    out: Optional[ChainAccept] = None,
+    block_accept_lens_out: Optional[torch.Tensor] = None,
+) -> ChainAccept:
+    """``out``: static buffers (the in-graph accept's) to copy the results into;
+    ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
+    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
+    bs = correct_len.shape[0]
+    if simulated_correct_len is not None:
+        # The accept runs as served; only its length is replaced.
+        correct_len = simulated_correct_len.repeat(bs).to(correct_len.dtype)
+        if simulate_bonus_sampling_info is not None:
+            assert target_logits is not None and simulated_bonus_seed is not None
+            bonus = sample_simulated_bonus(
+                target_logits=target_logits,
+                correct_len=correct_len,
+                greedy_bonus=bonus,
+                sampling_info=simulate_bonus_sampling_info,
+                bs=bs,
+                verify_num_draft_tokens=verify_num_draft_tokens,
+                seed=simulated_bonus_seed,
+            )
+        elif target_logits is not None:
+            # The accept's bonus is the real-length row's; take the simulated row's argmax.
+            bonus = (
+                target_logits.index_select(
+                    0, _simulated_rows(correct_len, verify_num_draft_tokens)
+                )
+                .argmax(dim=-1)
+                .to(bonus.dtype)
+                .view_as(bonus)
+            )
+    tp_sync.sync(sync_site, correct_len)
+    tp_sync.sync(sync_site, bonus)
+    tp_sync.sync(sync_site, cap_trim_lens)
+
+    finalized = FinalizeAcceptLens.execute(
+        correct_len=correct_len,
+        cap_trim_lens=cap_trim_lens,
+        prefix_lens=prefix_lens,
+    )
+    out_tokens = BuildOutTokens.execute(
+        draft_tokens=draft_tokens,
+        correct_len=correct_len,
+        bonus=bonus,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        gamma=gamma,
+    )
+    accept = ChainAccept(
+        correct_len=correct_len,
+        bonus=bonus,
+        cap_trim_lens=finalized.cap_trim_lens,
+        commit_lens=finalized.commit_lens,
+        new_seq_lens=finalized.new_seq_lens,
+        out_tokens=out_tokens,
+    )
+    if out is not None:
+        out.correct_len.copy_(accept.correct_len)
+        out.bonus.copy_(accept.bonus)
+        out.cap_trim_lens.copy_(accept.cap_trim_lens)
+        out.commit_lens.copy_(accept.commit_lens)
+        out.new_seq_lens.copy_(accept.new_seq_lens)
+        out.out_tokens.copy_(accept.out_tokens)
+        if block_accept_lens_out is not None:
+            torch.add(
+                accept.commit_lens, accept.cap_trim_lens, out=block_accept_lens_out
+            )
+        return out
+    return accept
+
+
+SGLANG_MOVED = {
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "7ef8512f41c9b673",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "8e1b2852bcbd4db0",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "462357ae9ddd1793",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": "cdef489a190def6e",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "b090f895e2eb2f65",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "16a7931956b861d3",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "dc302d50a8dfa8f2",
+    "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "b8c3ee8e69c47163",
+}
+
+SGLANG_READS = {
+    "kernels/ops/embeddings/engram_hash.py": ("engram_commit_history",),
+    "kernels/ops/sampling/__init__.py": ("argmax",),
+    "kernels/ops/speculative/dspark/dspark_accept.py": (
+        "AcceptGreedy",
+        "FinalizeAcceptLens",
+    ),
+    "kernels/ops/speculative/dspark/dspark_verify_window.py": ("BuildOutTokens",),
+    "kernels/ops/speculative/dspark/simulated_bonus.py": (
+        "simulated_bonus_partials_graph",
+    ),
+    "srt/sampling/verify_accept.py": ("ChainAccept",),
+    "srt/speculative/dspark_components/dspark_verify.py": (
+        "DsparkVerifyEpilogue",
+        "_draft_folds_static_commit",
+        "_sim_bonus_args",
+        "_simulated_rows",
+        "folds_static_commit",
+        "read_accept",
+        "sample_simulated_bonus",
+        "sim_bonus",
+        "simulate_fold",
+        "simulated_correct_len",
+    ),
+    "srt/speculative/spec_tp_sync.py": (
+        "DSPARK_ACCEPT_GRAPH",
+        "DSPARK_ACCEPT_SAMPLE",
+        "SpecTpSync",
+        "SpecTpSyncSite",
+        "enabled",
+        "sync",
+    ),
+}

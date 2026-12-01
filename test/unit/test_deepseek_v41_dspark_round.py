@@ -102,10 +102,11 @@ def test_capture_chooses_one_tail_per_role():
     obj.graph_owners = host.GraphOwnerRegistry()
     tail = Mock()
     obj.graph_owners.set_stock_tail("draft", tail)
+    obj._verify_epilogue = NS(capture_hook=Mock())
     target = obj._target_owner(None)
     draft = obj._draft_owner(None)
     assert target.name == draft.name == "plugin"
-    assert target.tail is None
+    assert target.tail is obj._verify_epilogue.capture_hook
     assert draft.tail is tail
 
 

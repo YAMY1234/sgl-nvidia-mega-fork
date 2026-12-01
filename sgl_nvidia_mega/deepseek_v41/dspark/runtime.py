@@ -124,7 +124,9 @@ class DSparkRuntime:
         self._capture_bs = tuple(sorted(get_exec().graph.cuda_graph_config.decode.bs))
         parallel = get_parallel()
         self._build_refusal = (
-            "verify is not static"
+            "the host retains the stock DSpark deferred KV implementation"
+            if hasattr(envs, "SGLANG_DSPARK_DEFER_CONTEXT_KV")
+            else "verify is not static"
             if self._verify_planner.mode_value != "static"
             else "attention DP owns different local batches"
             if parallel.attn_dp_enabled
@@ -845,6 +847,7 @@ SGLANG_READS = {
     "srt/speculative/spec_sampling_mask.py": ("SpeculativeSamplingMaskCapture",),
 }
 SGLANG_OPTIONAL_READS = {
+    "srt/environ.py": ("SGLANG_DSPARK_DEFER_CONTEXT_KV",),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
         "DSparkAdmission",
         "GraphOwner",
@@ -854,5 +857,5 @@ SGLANG_OPTIONAL_READS = {
         "set_owner_factory",
         "start_round",
         "stock_tail",
-    )
+    ),
 }

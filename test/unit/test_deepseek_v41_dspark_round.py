@@ -19,6 +19,20 @@ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime
 
 
+def _host_envs(monkeypatch, *, legacy=False):
+    fields = {
+        name: getattr(runtime.envs, name)
+        for name in (
+            "SGLANG_SIMULATE_ACC_LEN",
+            "SGLANG_SIMULATE_ACC_GREEDY",
+            "SGLANG_DSPARK_SIMULATE_FOLD",
+        )
+    }
+    if legacy:
+        fields["SGLANG_DSPARK_DEFER_CONTEXT_KV"] = NS(get=lambda: True)
+    monkeypatch.setattr(runtime, "envs", NS(**fields))
+
+
 def _batch(bs=2, *, mode=ForwardMode.DECODE, facts=None, **changes):
     return NS(
         **(
@@ -236,16 +250,28 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "device, widths, reason",
+    "device, widths, reason, legacy",
     [
-        ("cpu", (3, 6), "CUDA graphs are unavailable"),
-        ("cuda", (), "the target build covers none of the configured graph widths"),
+        ("cpu", (3, 6), "CUDA graphs are unavailable", False),
+        (
+            "cuda",
+            (),
+            "the target build covers none of the configured graph widths",
+            False,
+        ),
+        (
+            "cuda",
+            (3, 6),
+            "the host retains the stock DSpark deferred KV implementation",
+            True,
+        ),
     ],
 )
 @pytest.mark.parametrize("simulate", [False, True])
 def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
-    monkeypatch, device, widths, reason, simulate
+    monkeypatch, device, widths, reason, legacy, simulate
 ):
+    _host_envs(monkeypatch, legacy=legacy)
     names = runtime.DSPARK_BINDINGS
     scalar = torch.zeros(1, dtype=torch.int64) if simulate else None
     rng = torch.Generator().manual_seed(7) if simulate else None
@@ -293,22 +319,39 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         "MetadataState",
         Mock(side_effect=AssertionError("unserved build claimed metadata")),
     )
+    monkeypatch.setattr(host, "megakernel_agree", lambda *a, **kw: None)
+    binding = host.DSparkBinding(worker, names)
     with runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(2 if simulate else 0):
-        obj = runtime.DSparkRuntime(
-            host.DSparkBinding(worker, names), NS(widths=widths)
-        )
+        obj = runtime.DSparkRuntime(binding, NS(widths=widths))
     assert not obj.admission.batch_sizes
     assert obj._build_refusal == reason
     assert obj._metadata is None
     assert not hasattr(worker, "_metadata")
     assert obj._simulated_correct_len is scalar
     assert obj._verify_executor._simulated_acc_len_rng is rng
+    if legacy:
+        assert obj._deferred_draft_kv is None
+        assert obj._verify_epilogue is None
+        assert obj.before_draft_forward is None
+        stock_kv = torch.zeros(2, 3)
+        hidden = torch.arange(6).reshape(2, 3)
+        binding.graph_owners.set_stock_tail("target", stock_kv.copy_)
+        monkeypatch.setattr(host, "get_parallel", lambda: NS(tp_rank=0))
+        # The host dispatch declines before effects; its original graph tail remains usable.
+        dispatch = host.DSparkDispatch(obj, binding)
+        assert dispatch.decode_round(_batch()) is None
+        owner = binding.graph_owners.select(host.GraphKey(1, "target", ("size", 2)))
+        assert owner.name == "stock"
+        owner.tail(hidden)
+        assert torch.equal(stock_kv, hidden)
+        assert binding.future_relay is None
 
 
 @pytest.mark.parametrize("simulate_fold", [False, True])
 def test_scheduler_allocates_pools_before_the_first_target_owner(
     monkeypatch, simulate_fold
 ):
+    _host_envs(monkeypatch)
     from sglang.srt.layers.attention.dsv4 import unified_kv_gate
 
     from sgl_nvidia_mega.deepseek_v41.dspark import deferred_draft_kv

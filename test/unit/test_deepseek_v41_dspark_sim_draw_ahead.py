@@ -10,6 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+host = pytest.importorskip("sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding")
+if not hasattr(host, "DSparkAdmission"):
+    pytest.skip("SGLang has no local DSpark admission", allow_module_level=True)
+
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )

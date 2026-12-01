@@ -1,41 +1,583 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""A DSpark runtime offer that leaves graph ownership and every round with stock."""
+"""The DSpark whole round, admitted locally before any RNG draw or launch."""
 
-from typing import Any
+from __future__ import annotations
 
-from sgl_nvidia_mega.deepseek_v41.dspark.protocol import (
-    DSPARK_BINDINGS,
-    DSPARK_GUARDS,
+import logging
+from types import SimpleNamespace
+
+import torch
+from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+    DSparkAdmission,
+    GraphMetadataPhaseAdapter,
+    GraphOwner,
 )
+from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.draft_worker_common import build_block_pos_offsets
+from sglang.srt.speculative.dspark_components.dspark_draft import make_next_draft_input
+from sglang.srt.speculative.dspark_components.dspark_observability import InfoSegment
+from sglang.srt.speculative.dspark_components.dspark_planner import alloc_verify_window
+from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyExecutor
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
+
+from sgl_nvidia_mega.deepseek_v41.dspark.protocol import DSPARK_BINDINGS, DSPARK_GUARDS
+
+logger = logging.getLogger(__name__)
+
+SGLANG_READS = {
+    "srt/arg_groups/fields/*.py": (
+        "attn_dp_enabled",
+        "pp_size",
+        "speculative_use_block_verification",
+    ),
+    "srt/environ.py": ("SGLANG_SIMULATE_ACC_GREEDY", "SGLANG_SIMULATE_ACC_LEN", "envs"),
+    "srt/managers/utils.py": ("GenerationBatchResult",),
+    "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec", "tp_rank"),
+    "srt/sampling/sampling_batch_info.py": (
+        "SamplingBatchInfo",
+        "all_greedy",
+        "any_greedy",
+        "edits_logits",
+        "facts",
+        "greedy",
+        "truncates",
+    ),
+    "srt/sampling/verify_accept.py": ("VerifyAccept",),
+    "srt/speculative/dflash_info_v2.py": ("DFlashDraftInputV2",),
+    "srt/speculative/draft_worker_common.py": ("build_block_pos_offsets",),
+    "srt/speculative/dspark_components/dspark_draft.py": ("make_next_draft_input",),
+    "srt/speculative/dspark_components/dspark_observability.py": ("InfoSegment",),
+    "srt/speculative/dspark_components/dspark_planner.py": (
+        "alloc_verify_window",
+        "mode_value",
+        "resolve_verify_token_budget",
+        "schedule_layout",
+        "should_run_compact",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py": (
+        "TargetVerifyExecutor",
+        "accept_and_finalize",
+        "begin_simulated_step",
+        "run_compact",
+        "run_non_compact",
+        "verify_epilogue",
+    ),
+    "srt/speculative/host_verify_tree.py": ("HostVerifyTree",),
+    "srt/speculative/spec_sampling_mask.py": ("SpeculativeSamplingMaskCapture",),
+}
+SGLANG_OPTIONAL_READS = {
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
+        "DSparkAdmission",
+        "GraphMetadataPhaseAdapter",
+        "GraphOwner",
+        "admits",
+        "pull",
+        "set_owner_factory",
+        "start_round",
+        "stock_tail",
+    )
+}
+
+SGLANG_MOVED = {
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "be231931137782e2"
+}
 
 
 class DSparkRuntime:
     bindings = DSPARK_BINDINGS
     guards = DSPARK_GUARDS
 
-    def __init__(self, binding: Any, built: Any) -> None:
+    def __init__(self, binding, built):
         self._binding = binding
         self._built = built
-        self.graph_owners = binding.pull("graph_owners")
+        pull = binding.pull
+        self.graph_owners = pull("graph_owners")
+        self.device = pull("device")
+        self.gamma = pull("gamma")
+        self.verify_num_draft_tokens = pull("verify_num_draft_tokens")
+        self.target_worker = pull("target_worker")
+        self.model_runner = pull("target_model_runner")
+        self.draft_model_runner = pull("draft_model_runner")
+        self.draft_model = pull("draft_model")
+        self._kv_injector = pull("kv_injector")
+        self._tp_sync = pull("tp_sync")
+        self._draft_context = pull("draft_context")
+        self._verify_planner = pull("verify_planner")
+        self._observers = pull("observers")
+        self._observe_acceptance = pull("observe_acceptance")
+        self._commit_target_mamba_states_after_verify = pull(
+            "commit_target_mamba_states"
+        )
+        self._commit_hidden = pull("commit_hidden")
+        self._proposer = SimpleNamespace(
+            propose=pull("propose"), draft_block_ids_view=pull("draft_block_ids_view")
+        )
+        self._resolve_draft_sampler = lambda: pull("draft_sampler")
+        self._block_pos_offsets = build_block_pos_offsets(
+            length=self.verify_num_draft_tokens, device=self.device
+        )
+        self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
+        self._simulated_correct_len = (
+            torch.zeros((1,), dtype=torch.int64, device=self.device)
+            if self._simulate_acc_len > 0
+            else None
+        )
+        self._simulate_acc_greedy = (
+            self._simulate_acc_len > 0 and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
+        )
+        self._sim_draw_ahead = False
+        self._verify_inputs_ready = None
+        self._verify_epilogue = None
+        self._deferred_draft_kv = None
+        self._sampling_accept_graph = None
+        self._rejection_noise = None
+        self.num_folded_verify_ids_steps = 0
+        self.num_sim_draws_ahead = 0
+        self.num_relayed_in_graph_steps = 0
+        self._declines = set()
+        self._capture_bs = tuple(get_exec().graph.cuda_graph_config.decode.bs)
+        parallel = get_parallel()
+        self._build_refusal = (
+            "verify is not static"
+            if self._verify_planner.mode_value != "static"
+            else "attention DP owns different local batches"
+            if parallel.attn_dp_enabled
+            else "pipeline parallelism owns multiple stages"
+            if parallel.pp_size != 1
+            else "CUDA graphs are unavailable"
+            if torch.device(self.device).type != "cuda" or not self._capture_bs
+            else ""
+        )
+        self._verify_executor = TargetVerifyExecutor(
+            target_worker=self.target_worker,
+            gamma=self.gamma,
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            model_runner=self.model_runner,
+            kv_injector=self._kv_injector,
+            tp_sync=self._tp_sync,
+            simulate_acc_len=self._simulate_acc_len,
+            simulated_correct_len=self._simulated_correct_len,
+            block_verification=get_spec().speculative_use_block_verification,
+        )
+        widths = (
+            frozenset(range(1, max(self._capture_bs) + 1))
+            if not self._build_refusal
+            else frozenset()
+        )
+        self.admission = DSparkAdmission(batch_sizes=widths, sampled_batch_sizes=widths)
+        if not self._build_refusal:
+            self.graph_owners.set_owner_factory("target", self._target_owner)
+            self.graph_owners.set_owner_factory("draft", self._draft_owner)
 
-    def capture_draft_graphs(
-        self, capture_stock, *, capture_decode_cuda_graph: bool
-    ) -> None:
+    def _target_owner(self, key):
+        return GraphOwner("plugin", None, GraphMetadataPhaseAdapter())
+
+    def _draft_owner(self, key):
+        return GraphOwner(
+            "plugin", self.graph_owners.stock_tail("draft"), GraphMetadataPhaseAdapter()
+        )
+
+    def capture_draft_graphs(self, capture_stock, *, capture_decode_cuda_graph):
         capture_stock(capture_decode_cuda_graph=capture_decode_cuda_graph)
 
+    def _unserved(self, batch, coordination_plan):
+        if self._build_refusal:
+            return self._build_refusal
+        if coordination_plan is not None:
+            return "DP coordination owns this round"
+        if not self.admission.admits(batch):
+            return "the scheduler facts exceed the build's round capabilities"
+        return ""
+
     def decode_round(
-        self,
-        batch,
-        *,
-        on_publish,
-        grammar_barrier,
-        coordination_plan=None,
-    ) -> None:
+        self, batch, *, on_publish, grammar_barrier, coordination_plan=None
+    ):
+        reason = self._unserved(batch, coordination_plan)
+        if reason:
+            if reason not in self._declines and get_parallel().tp_rank == 0:
+                logger.info("DSpark round runs stock: %s", reason)
+                self._declines.add(reason)
+            return None
+        self._binding.start_round()
+        return self._round(
+            batch, on_publish=on_publish, grammar_barrier=grammar_barrier
+        )
+
+    def finish_previous_round(self):
+        pass
+
+    def reset_cache(self):
+        pass
+
+    def _sampling_graph_eligible(self, **kwargs):
+        return False
+
+    def _future_relay_in_graph(self, **kwargs):
         return None
 
-    def finish_previous_round(self) -> None:
-        pass
+    def _block_accept_lens(self, *, accept, folded_accept, bs):
+        return accept.correct_len + 1 + accept.cap_trim_lens
 
-    def reset_cache(self) -> None:
-        pass
+    def _round(self, batch, *, on_publish, grammar_barrier):
+        if batch.spec_info is None:
+            batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
+        draft_input = batch.spec_info
+        if not isinstance(draft_input, DFlashDraftInputV2):
+            raise RuntimeError(
+                "DSpark spec-v2 expected DFlashDraftInputV2 state on the running batch."
+            )
+        batch.seq_lens.record_stream(
+            torch.get_device_module(self.device).current_stream()
+        )
+        bs = len(batch.seq_lens)
+        device = self.device
+        prefix_lens = batch.seq_lens
+
+        self._observers.begin_step()
+
+        target_model = self.target_worker.model_runner.model
+        anchor_ids = self._proposer.draft_block_ids_view(
+            bs=bs, device=prefix_lens.device
+        )
+        window_seq_lens_cpu = (
+            batch.seq_lens_cpu
+            if batch.seq_lens_cpu is not None
+            else draft_input.nxt_kv_lens_cpu
+        )
+        verify_window = alloc_verify_window(
+            batch=batch,
+            bs=bs,
+            device=device,
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            block_pos_offsets=self._block_pos_offsets,
+            model_runner=self.model_runner,
+            seq_lens_cpu=window_seq_lens_cpu,
+            bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
+            anchor_ids=anchor_ids,
+        )
+        if self._verify_inputs_ready is not None:
+            # The verify's inputs are final here; the early metadata waits for this.
+            self._verify_inputs_ready.record()
+
+        sampling_info = batch.sampling_info
+        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
+        # Simulated acceptance overrides correct_len; the bonus is drawn at that row
+        # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
+        # draft and accept greedy, on a greedy stand-in for the batch's info.
+        simulate_bonus_sampling_info = None
+        if (
+            self._simulated_correct_len is not None
+            and not sampling_info.facts.all_greedy
+        ):
+            simulate_bonus_sampling_info = sampling_info
+            if (
+                self._simulate_acc_greedy
+                and not verify.facts.edits_logits
+                and not verify.facts.truncates
+            ):
+                sampling_info = SamplingBatchInfo.greedy(
+                    bs, vocab_size=sampling_info.vocab_size, device=device
+                )
+        if self._sim_draw_ahead:
+            self._begin_simulated_step_ahead(
+                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
+            )
+        with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
+            proposal = self._proposer.propose(
+                batch=batch,
+                draft_input=draft_input,
+                verify_window=verify_window,
+                bs=bs,
+                device=device,
+                target_model=target_model,
+                sampling_info=sampling_info,
+                anchor_prepared=anchor_ids is not None,
+            )
+        if self._verify_inputs_ready is not None:
+            self._stage_target_verify_metadata(
+                batch=batch,
+                verify_window=verify_window,
+                seq_lens_cpu=window_seq_lens_cpu,
+            )
+        draft_block_ids = proposal.draft_block_ids
+        draft_block = proposal.draft_block
+        draft_tokens = draft_block.draft_tokens
+        confidence = proposal.confidence
+
+        verify_token_budget = self._verify_planner.resolve_verify_token_budget(
+            draft_input=draft_input,
+            confidence=confidence,
+            prefix_lens=prefix_lens,
+            req_pool_indices=batch.req_pool_indices,
+        )
+
+        layout = self._verify_planner.schedule_layout(
+            req_pool_indices=batch.req_pool_indices,
+            prefix_lens=prefix_lens,
+            device=device,
+            confidence=confidence,
+            budget=verify_token_budget,
+            global_num_reqs=None,
+            dp_tier_num_tokens=None,
+        )
+        run_compact = self._verify_planner.should_run_compact(layout=layout)
+
+        verify_ids_2d = proposal.verify_ids
+        if verify_ids_2d is None:
+            verify_ids_2d = torch.cat(
+                [draft_block_ids[:, :1], draft_tokens], dim=1
+            ).contiguous()
+        else:
+            self.num_folded_verify_ids_steps += 1
+            if self.num_folded_verify_ids_steps == 1:
+                logger.info("Verify ids read from the draft graph output (first step).")
+
+        # Must stay ahead of the target verify launch below.
+        host_tree = (
+            HostVerifyTree.from_linear_chain(verify_ids_2d)
+            if verify.needs_host_tree
+            else None
+        )
+
+        fold_eligible = (
+            self._verify_executor.verify_epilogue is not None
+            and proposal.folded
+            # The epilogue's in-graph accept is greedy (AcceptGreedy);
+            # sampling batches must take the eager accept path even when the
+            # draft proposal itself folded.
+            and sampling_info.facts.all_greedy
+            # A live grammar forces the eager path: the folded epilogue accepts inside
+            # the cuda graph off its own buffers, where the mask below never lands.
+            and not verify.facts.edits_logits
+            # The graph accept is greedy: a sampled simulated bonus stays in the graph
+            # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
+            and (
+                simulate_bonus_sampling_info is None
+                or self._verify_executor.verify_epilogue.simulate_fold
+            )
+        )
+        if not self._sim_draw_ahead:
+            self._verify_executor.begin_simulated_step()
+            if fold_eligible and self._verify_executor.verify_epilogue.simulate_fold:
+                self._verify_executor.verify_epilogue.begin_sim_bonus(
+                    bs,
+                    (
+                        None
+                        if simulate_bonus_sampling_info is None
+                        else simulate_bonus_sampling_info.temperatures[:bs]
+                    ),
+                )
+        with self._observers.segment(InfoSegment.TARGET_VERIFY):
+            if run_compact:
+                target_verify, hidden_strided = self._verify_executor.run_compact(
+                    batch=batch,
+                    layout=layout,
+                    draft_block_ids=draft_block_ids,
+                    draft_tokens=draft_tokens,
+                    bs=bs,
+                    device=device,
+                    verify_window=verify_window,
+                    inject_gate=fold_eligible,
+                )
+            else:
+                if (
+                    self._verify_epilogue is not None
+                    and self._verify_planner.mode_value == "static"
+                ):
+                    self._verify_epilogue.begin_static_step(bs, fold_eligible)
+                target_verify = self._verify_executor.run_non_compact(
+                    batch=batch,
+                    draft_input=draft_input,
+                    verify_ids_2d=verify_ids_2d,
+                    verify_window=verify_window,
+                )
+                hidden_strided = None
+        logits_output = target_verify.logits_output
+        can_run_cuda_graph = target_verify.can_run_cuda_graph
+        verify.build_row_inputs(
+            host_tree, logits_output=logits_output, barrier=grammar_barrier
+        )
+        target_logits = logits_output.next_token_logits
+        # Without a stage the adjust only returns the batch's info, which would
+        # replace a simulated greedy accept's stand-in (taken only without a stage).
+        if verify.facts.edits_logits:
+            # run_compact scatters its rows back to (bs * chain_len), so the rows
+            # line up with the verify ids on both verify paths.
+            target_logits, sampling_info = verify.adjust(
+                target_logits, verify_ids_2d, positions=verify_window.positions_2d
+            )
+        epilogue = self._verify_executor.verify_epilogue
+        folded_accept = (
+            fold_eligible
+            and can_run_cuda_graph
+            and (run_compact or self._verify_planner.mode_value == "static")
+        )
+        region_accept = None
+        if (
+            not folded_accept
+            and can_run_cuda_graph
+            and not run_compact
+            and self._sampling_graph_eligible(
+                proposal_folded=proposal.folded,
+                sampling_info=sampling_info,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
+        ):
+            if simulate_bonus_sampling_info is not None:
+                epilogue.begin_sim_bonus(
+                    bs, simulate_bonus_sampling_info.temperatures[:bs]
+                )
+            region_accept = self._sampling_accept_graph.run(
+                bs=bs, target_logits=target_logits
+            )
+        # The accept and its commits ran in a graph: the verify graph's fold or the
+        # sampling-accept region replayed right after it.
+        graph_accept = folded_accept or region_accept is not None
+        if region_accept is not None:
+            accept = region_accept
+        else:
+            accept = self._verify_executor.accept_and_finalize(
+                folded_accept=folded_accept,
+                bs=bs,
+                verify_ids_2d=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                layout=layout,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
+            # The graph accepts never run with a custom logit processor: it
+            # adjusts the logits.
+            verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
+        verify.commit(
+            VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
+            logits_output=logits_output,
+        )
+        if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
+            self._observe_acceptance(
+                features=proposal.acceptance_features,
+                accept=accept,
+                layout=layout if run_compact else None,
+            )
+        if graph_accept and self._deferred_draft_kv is not None:
+            self._deferred_draft_kv.note_staged(batch.reqs)
+        engram_in_graph = (
+            folded_accept and not run_compact and epilogue.folds_engram_commit
+        ) or (
+            region_accept is not None and self._sampling_accept_graph.committed_engram
+        )
+        # The static verify graph committed the engram history when it folded the accept.
+        if not engram_in_graph:
+            self.model_runner.ngram_embedding_manager.update_after_verify(
+                verify_ids_2d=verify_ids_2d,
+                req_pool_indices=batch.req_pool_indices,
+                commit_lens=accept.commit_lens,
+            )
+        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+            sampling_info,
+            next_token_logits=logits_output.next_token_logits,
+            draft_input=draft_input,
+            draft_token_num=self.verify_num_draft_tokens,
+            bs=bs,
+            greedy_mask=draft_block.greedy_mask,
+        )
+        if sampling_mask_capture is not None:
+            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
+                out_tokens=accept.out_tokens,
+                commit_lens=accept.commit_lens,
+            )
+        relay = self._future_relay_in_graph(
+            run_compact=run_compact, folded_accept=graph_accept
+        )
+        if relay is not None:
+            relay.published_seq_lens = accept.new_seq_lens
+        if on_publish is not None:
+            if confidence is not None:
+                on_publish(accept.new_seq_lens, confidence=confidence)
+            else:
+                on_publish(accept.new_seq_lens)
+
+        self._commit_target_mamba_states_after_verify(
+            batch=batch,
+            seq_lens_pre_verify=prefix_lens,
+            seq_lens_post_verify=accept.new_seq_lens,
+            commit_lens=accept.commit_lens,
+        )
+
+        folded_commit = graph_accept and (
+            epilogue.folds_commit if run_compact else epilogue.folds_static_commit
+        )
+        # Consume in this step: every decode graph size shares one aux output,
+        # which the next target forward overwrites (resolve_aux_hidden_states_width).
+        if not folded_commit:
+            with self._draft_context():
+                self._commit_hidden(
+                    batch=batch,
+                    layout=layout,
+                    hidden_strided=hidden_strided,
+                    verify_window=verify_window,
+                    logits_output=logits_output,
+                    commit_lens=accept.commit_lens,
+                    bs=bs,
+                    run_compact=run_compact,
+                )
+        logits_output.hidden_states = None
+
+        self._observers.observe_verify_step(
+            forward_ct=int(batch.forward_iter),
+            reqs=batch.reqs,
+            bs=bs,
+            proposal_folded=proposal.folded,
+            verify_ids_2d=verify_ids_2d,
+            target_logits=logits_output.next_token_logits,
+            layout=layout,
+            confidence=confidence,
+            confidence_raw=proposal.confidence_raw,
+            prefix_lens=prefix_lens,
+            draft_tokens=draft_tokens,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+            facts=verify.facts,
+            correct_len=accept.correct_len,
+            cap_trim_lens=accept.cap_trim_lens,
+            bonus=accept.bonus,
+            commit_lens=accept.commit_lens,
+            verify_token_budget=verify_token_budget,
+            req_pool_indices=batch.req_pool_indices,
+            verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
+            dp_tier_num_tokens=None,
+        )
+
+        next_draft_input = make_next_draft_input(
+            bonus_tokens=accept.bonus,
+            new_seq_lens=accept.new_seq_lens,
+        )
+        if relay is not None:
+            relay.published_bonus = next_draft_input.bonus_tokens
+        return GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=accept.out_tokens.reshape(-1),
+            accept_lens=accept.commit_lens,
+            block_accept_lens=self._block_accept_lens(
+                accept=accept, folded_accept=graph_accept, bs=bs
+            ),
+            cap_lens=(
+                layout.verify_lens.to(torch.int32) if layout is not None else None
+            ),
+            can_run_cuda_graph=can_run_cuda_graph,
+            next_draft_input=next_draft_input,
+            speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
+            new_seq_lens=accept.new_seq_lens,
+        )

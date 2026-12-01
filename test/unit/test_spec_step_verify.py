@@ -179,3 +179,79 @@ def test_declined_shard_keys_gather_and_publish_full_logits(monkeypatch, bonus):
         assert torch.equal(
             simulate.call_args.kwargs["target_predict"], tokens.view(1, 2)
         )
+
+
+@pytest.mark.parametrize("need_min_p", [False, True])
+def test_sampled_verify_reads_min_p_from_sampling_facts(monkeypatch, need_min_p):
+    monkeypatch.setattr(spec_utils, "SIMULATE_ACC_LEN", -1)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_group=SimpleNamespace(world_size=1)),
+    )
+    monkeypatch.setattr(eagle_utils, "_is_cpu", False)
+    monkeypatch.setattr(eagle_utils, "_is_hip", False)
+    monkeypatch.setattr(eagle_utils, "_is_xpu", False)
+    monkeypatch.setattr(eagle_utils, "_chain_accept_applies", lambda **kwargs: False)
+    monkeypatch.setattr(
+        eagle_utils,
+        "get_spec",
+        lambda: SimpleNamespace(
+            speculative_use_rejection_sampling=False,
+            speculative_accept_threshold_single=1.0,
+            speculative_accept_threshold_acc=1.0,
+        ),
+    )
+    monkeypatch.setattr(
+        eagle_utils, "sampling_softmax", lambda logits, **kwargs: logits.softmax(dim=-1)
+    )
+    min_p = Mock(side_effect=lambda probs, thresholds: probs)
+    monkeypatch.setattr(eagle_utils, "min_p_renorm_prob", min_p)
+    monkeypatch.setattr(
+        eagle_utils,
+        "_verify_coins",
+        lambda **kwargs: (torch.zeros(1, 2), torch.zeros(1)),
+    )
+
+    def sample(**kwargs):
+        kwargs["predicts"].copy_(kwargs["target_probs"].argmax(dim=-1).flatten())
+        kwargs["accept_index"].copy_(torch.tensor([[0, 1]]))
+        kwargs["accept_token_num"].fill_(1)
+
+    sampled = Mock(side_effect=sample)
+    monkeypatch.setattr(eagle_utils, "tree_speculative_sampling_target_only", sampled)
+    output = LogitsProcessorOutput(
+        next_token_logits=torch.tensor([[0.0, 2.0], [3.0, 0.0]])
+    )
+    predict, accept_lens, _ = hooks._tree_accept()(
+        verify_input=SimpleNamespace(
+            draft_token_num=2,
+            max_tree_depth=2,
+            tree_topk=1,
+            retrieve_index=None,
+            retrieve_next_token=None,
+            retrieve_next_sibling=None,
+        ),
+        batch=SimpleNamespace(device="cpu", seq_lens=torch.tensor([1])),
+        logits_output=output,
+        next_token_logits=output.next_token_logits,
+        vocab_shard=None,
+        sampling_info=SimpleNamespace(
+            facts=SamplingFacts(need_min_p=need_min_p),
+            temperatures=torch.tensor([1.0]),
+            min_ps=torch.tensor([0.1]),
+        ),
+        candidates=torch.tensor([[0, 1]]),
+        uno_target_max_top_k=None,
+        watermark=False,
+        simulated_acc_len=None,
+        simulated_acc_len_rng=None,
+        sparse_bonus_argmax=False,
+        local_keys=None,
+    )
+    assert min_p.call_count == int(need_min_p)
+    if need_min_p:
+        assert torch.equal(min_p.call_args.args[1], torch.tensor([0.1, 0.1]))
+    sampled.assert_called_once()
+    assert predict.tolist() == [1, 0]
+    assert accept_lens.tolist() == [2]

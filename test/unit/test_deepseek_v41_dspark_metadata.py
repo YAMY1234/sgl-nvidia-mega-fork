@@ -69,8 +69,10 @@ def _phase(monkeypatch):
         attention_variant="candidate_filtered",
         padded_bs=2,
         raw_bs=2,
+        captured_req_width=3,
+        buffers=NS(out_cache_loc=torch.arange(12) + 20),
         record_metadata_done=Mock(),
-        build_replay_view=lambda: fb,
+        build_replay_view=lambda: NS(**vars(fb)),
     )
     phase = host.GraphMetadataPhase(
         host.GraphKey(1, "target", ("size", 2)), backend, fb, install, view
@@ -124,6 +126,66 @@ def test_replay_defers_metadata_until_after_input_fill(monkeypatch):
     phase.forward_batch.seq_lens.add_(9)
     result.prepare_metadata()
     assert torch.equal(reads[0], torch.tensor([12, 14]))
+
+
+@pytest.mark.parametrize("early_variant", [False, True])
+def test_uncaptured_glue_uses_registry_cache_location_storage(
+    monkeypatch, early_variant
+):
+    _, adapter, phase = _phase(monkeypatch)
+    phase.runner.attention_variant = (
+        "candidate_filtered" if early_variant else "default"
+    )
+    phase.runner.raw_bs = 1
+    adapter.capture(phase, lambda: phase.install_metadata(Snapshot()))
+    live = phase.forward_batch.out_cache_loc
+    num_tokens = phase.runner.padded_bs * phase.runner.captured_req_width
+    static = phase.runner.buffers.out_cache_loc[:num_tokens]
+    addresses = {}
+
+    def record_storage(stage, out_cache_loc):
+        addresses[stage] = (out_cache_loc.data_ptr(), out_cache_loc.shape)
+
+    def run(builder, fb, key):
+        record_storage("glue", fb.out_cache_loc)
+        builder.init_forward_metadata_out_graph(fb)
+
+    if early_variant:
+
+        def prepare_verify(**kwargs):
+            record_storage("builder", kwargs["out_cache_loc"])
+            return {}
+
+        install = adapter._install_early_verify_metadata
+
+        def install_verify(raw_metadata, out_cache_loc):
+            record_storage("install", out_cache_loc)
+            install(raw_metadata, out_cache_loc)
+
+        phase.backend.init_forward_metadata_target_verify = prepare_verify
+        monkeypatch.setattr(adapter, "_install_early_verify_metadata", install_verify)
+    else:
+
+        def prepare_metadata(fb):
+            record_storage("builder", fb.out_cache_loc)
+            phase.backend.forward_metadata = Snapshot()
+
+        phase.backend.init_forward_metadata_out_graph = prepare_metadata
+
+    adapter.glue = NS(is_captured=lambda key: False, run=run)
+    adapter.replay_prepare(
+        phase, Mock(side_effect=AssertionError("stock"))
+    ).prepare_metadata()
+
+    stages = ("glue", "builder", "install") if early_variant else ("glue", "builder")
+    assert addresses == {stage: (static.data_ptr(), static.shape) for stage in stages}
+    assert static.data_ptr() != live.data_ptr()
+    assert phase.forward_batch.out_cache_loc is live
+    if early_variant:
+        assert torch.equal(
+            adapter._captured.core_attn_metadata.swa_out_cache_loc,
+            (static + 100).to(torch.int32),
+        )
 
 
 def test_taken_early_stage_skips_only_its_four_slots(monkeypatch):

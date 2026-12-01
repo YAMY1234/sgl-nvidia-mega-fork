@@ -200,7 +200,13 @@ class TargetMetadataAdapter(GraphMetadataPhaseAdapter):
         if self.glue.is_captured(phase.key):
             self.glue.replay(phase.key)
         else:
-            self.glue.run(self._builder, phase.runner.build_replay_view(), phase.key)
+            view = phase.runner
+            fb_view = view.build_replay_view()
+            if fb_view.out_cache_loc is not None:
+                # Glue captures input addresses; replay updates the registry slot.
+                num_tokens = view.padded_bs * view.captured_req_width
+                fb_view.out_cache_loc = view.buffers.out_cache_loc[:num_tokens]
+            self.glue.run(self._builder, fb_view, phase.key)
         phase.install_metadata(self._builder.forward_metadata, tail_metadata=None)
 
     def reset(self):

@@ -82,47 +82,89 @@ def test_decline_precedes_rng_mutation_and_phases(monkeypatch, changes):
     obj._round.assert_not_called()
 
 
-def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
+@pytest.mark.parametrize(
+    "path, first_row_only, simulated_greedy",
+    [
+        ("eager", False, False),
+        ("eager", True, False),
+        ("folded", False, False),
+        ("region", False, False),
+        ("eager", False, True),
+    ],
+)
+def test_verify_step_commits_round_data(
+    monkeypatch, path, first_row_only, simulated_greedy
+):
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
+    from sglang.srt.sampling.sampling_batch_info import (
+        ProcessorEntry,
+        SamplingBatchInfo,
+    )
+    from sglang.srt.sampling.sampling_pipeline import VerifyStep
+    from sglang.srt.sampling.verify_accept import ChainAccept
+
+    class FirstRowProcessor(CustomLogitProcessor):
+        supports_row_prefix = False
+
+        def __call__(self, logits, custom_params):
+            logits.fill_(-float("inf"))
+            logits[:, 10] = 0
+            return logits
+
     obj = _runtime()
-    order = []
     bs, width = 2, 3
     candidates = torch.tensor([[10, 11, 12], [20, 21, 22]])
     lens = torch.tensor([5, 7])
-    accept = NS(
+    static_commit = torch.tensor([2, 1], dtype=torch.int32)
+    static_seq = torch.tensor([7, 8])
+    static_bonus = torch.tensor([99, 98])
+    accept = ChainAccept(
         out_tokens=candidates,
         correct_len=torch.tensor([1, 0]),
         cap_trim_lens=torch.zeros(bs, dtype=torch.int32),
-        commit_lens=torch.tensor([2, 1], dtype=torch.int32),
-        new_seq_lens=torch.tensor([7, 8]),
-        bonus=torch.tensor([99, 98]),
+        commit_lens=static_commit,
+        new_seq_lens=static_seq,
+        bonus=static_bonus,
     )
     draft_input = runtime.DFlashDraftInputV2.create_idle_input(device="cpu")
     draft_input.nxt_kv_lens_cpu = None
     proposal = NS(
         draft_block_ids=candidates,
         draft_block=NS(draft_tokens=candidates[:, 1:], greedy_mask=None),
-        folded=False,
+        folded=path != "eager",
         verify_ids=candidates,
         confidence=None,
         confidence_raw=None,
         acceptance_features=None,
     )
-    logits = NS(
+    logits = LogitsProcessorOutput(
         next_token_logits=torch.zeros(bs * width, 100),
-        hidden_states=torch.ones(bs * width, 4),
+        hidden_states=torch.arange(bs * width * 4).reshape(bs * width, 4).float(),
     )
+    hidden = logits.hidden_states.clone().view(bs, width, 4)
     batch = _batch()
     batch.seq_lens, batch.seq_lens_cpu = lens, lens
     batch.spec_info = draft_input
     batch.req_pool_indices = torch.tensor([1, 2])
     batch.reqs, batch.forward_iter, batch.spec_verify_tier_num_tokens = [], 1, 0
-    batch.sampling_info.vocab_size = 100
-    verify = NS(
-        facts=NS(all_greedy=True, edits_logits=False, truncates=False),
-        needs_host_tree=False,
-        build_row_inputs=lambda *a, **kw: order.append("row_inputs"),
-        restrict_chain_accept_to_first_row=lambda *a, **kw: None,
-        commit=lambda *a, **kw: order.append("sampling_commit"),
+    batch.sampling_info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
+    if path == "region" or simulated_greedy:
+        batch.sampling_info.facts = SamplingFacts()
+        batch.sampling_info.temperatures.fill_(0.7)
+    if first_row_only:
+        batch.sampling_info.facts = SamplingFacts(
+            all_greedy=True, any_greedy=True, custom_logit_processor=True
+        )
+        batch.sampling_info.custom_params = [{}, None]
+        batch.sampling_info.custom_logit_processor = {
+            0: ProcessorEntry(FirstRowProcessor(), [0], torch.tensor([0]))
+        }
+    verify = VerifyStep(
+        batch=batch,
+        facts=batch.sampling_info.facts,
+        watermark=None,
+        watermark_full_mask=False,
     )
     obj.device, obj.gamma, obj.verify_num_draft_tokens = "cpu", width - 1, width
     obj._block_pos_offsets = torch.arange(width)
@@ -131,19 +173,21 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
             model=object(), sampling_pipeline=NS(plan_verify=lambda *a, **kw: verify)
         )
     )
+    engram_lens, committed_lens = torch.zeros(bs), torch.zeros(bs)
+    kv = torch.zeros_like(hidden)
     obj.model_runner = NS(
         ngram_embedding_manager=NS(
-            update_after_verify=lambda **kw: order.append("engram_commit")
+            update_after_verify=lambda **kw: engram_lens.copy_(kw["commit_lens"])
         )
     )
     obj._proposer = NS(
         draft_block_ids_view=lambda **kw: candidates,
-        propose=lambda **kw: order.append("draft") or proposal,
+        propose=lambda **kw: proposal,
     )
     obj._observers = NS(
-        begin_step=lambda: order.append("begin"),
+        begin_step=lambda: None,
         segment=lambda *a: nullcontext(),
-        observe_verify_step=lambda **kw: order.append("observe"),
+        observe_verify_step=lambda **kw: None,
     )
     obj._draft_context = nullcontext
     obj._verify_planner = NS(
@@ -152,22 +196,53 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
         schedule_layout=lambda **kw: None,
         should_run_compact=lambda **kw: False,
     )
+    epilogue = NS(
+        simulate_fold=False,
+        folds_static_commit=False,
+        folds_engram_commit=False,
+        future_relay=None,
+        begin_static_step=lambda *a: None,
+        begin_sim_bonus=lambda *a: None,
+        read_block_accept_lens=lambda *a: None,
+    )
+
+    def eager_or_folded_accept(**kw):
+        assert path != "region", "sampling region unexpectedly fell back"
+        assert kw["folded_accept"] == (path == "folded")
+        if simulated_greedy:
+            assert kw["sampling_info"].top_ks.tolist() == [1, 1]
+            assert kw["sampling_info"].temperatures.tolist() == [[1.0], [1.0]]
+        return accept
+
+    obj._verify_epilogue = epilogue
     obj._verify_executor = NS(
-        verify_epilogue=None,
-        begin_simulated_step=lambda: order.append("simulate"),
-        run_non_compact=lambda **kw: (
-            order.append("target") or NS(logits_output=logits, can_run_cuda_graph=False)
+        verify_epilogue=epilogue,
+        begin_simulated_step=lambda: None,
+        run_non_compact=lambda **kw: NS(
+            logits_output=logits, can_run_cuda_graph=path != "eager"
         ),
-        accept_and_finalize=lambda **kw: order.append("accept") or accept,
+        accept_and_finalize=eager_or_folded_accept,
     )
-    obj._commit_target_mamba_states_after_verify = lambda **kw: order.append(
-        "mamba_commit"
+    obj._sampling_accept_graph = NS(run=lambda **kw: accept, committed_engram=False)
+    obj._commit_target_mamba_states_after_verify = lambda **kw: committed_lens.copy_(
+        kw["commit_lens"]
     )
-    obj._commit_hidden = lambda **kw: order.append("hidden_commit")
-    obj._publish_acceptance = lambda new_seq_lens, **kw: kw["on_publish"](new_seq_lens)
-    obj._verify_inputs_ready = obj._simulated_correct_len = obj._verify_epilogue = (
-        obj._deferred_draft_kv
-    ) = None
+
+    def commit_hidden(**kw):
+        mask = torch.arange(width)[None, :] < kw["commit_lens"][:, None]
+        kv.copy_(hidden * mask[:, :, None])
+
+    obj._commit_hidden = commit_hidden
+    published = {}
+
+    def publish(new_seq_lens, *, bonus_tokens, **kw):
+        published.update(seq=new_seq_lens.clone(), bonus=bonus_tokens.clone())
+
+    obj._publish_acceptance = publish
+    obj._verify_inputs_ready = obj._deferred_draft_kv = None
+    obj._simulated_correct_len = torch.tensor([1]) if simulated_greedy else None
+    obj._simulate_acc_len = 2 if simulated_greedy else 0
+    obj._simulate_acc_greedy = simulated_greedy
     obj._sim_draw_ahead = False
     obj.num_folded_verify_ids_steps = 0
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *a: None)
@@ -182,27 +257,26 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
     )
-    result = obj._round(
-        batch, on_publish=lambda *a, **kw: order.append("publish"), grammar_barrier=None
-    )
-    assert order == [
-        "begin",
-        "draft",
-        "simulate",
-        "target",
-        "row_inputs",
-        "accept",
-        "sampling_commit",
-        "engram_commit",
-        "publish",
-        "mamba_commit",
-        "hidden_commit",
-        "observe",
-    ]
-    assert torch.equal(result.accept_lens, accept.commit_lens)
+    result = obj._round(batch, on_publish=None, grammar_barrier=None)
+    expected_lens = torch.tensor([1, 1] if first_row_only else [2, 1])
+    expected_seq = lens + expected_lens
+    expected_bonus = torch.tensor([10, 98] if first_row_only else [99, 98])
+    assert torch.equal(result.accept_lens, expected_lens)
+    assert torch.equal(result.block_accept_lens, torch.tensor([2, 1]))
+    assert torch.equal(result.new_seq_lens, expected_seq)
+    assert torch.equal(published["seq"], expected_seq)
+    assert torch.equal(published["bonus"], expected_bonus)
+    assert torch.equal(committed_lens, expected_lens)
+    assert torch.equal(engram_lens, expected_lens)
     assert torch.equal(
-        result.block_accept_lens, accept.correct_len + 1 + accept.cap_trim_lens
+        kv, hidden * (torch.arange(width)[None, :] < expected_lens[:, None])[:, :, None]
     )
+    # First-row cutting must replace views, preserving the static graph buffers.
+    assert static_commit.tolist() == [2, 1]
+    assert static_seq.tolist() == [7, 8]
+    assert static_bonus.tolist() == [99, 98]
+    if first_row_only:
+        assert logits.next_token_logits[0].argmax() == 10
     assert logits.hidden_states is None
 
 

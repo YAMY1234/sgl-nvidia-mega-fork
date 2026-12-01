@@ -21,7 +21,6 @@ from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_trito
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_worker_common import build_block_pos_offsets
 from sglang.srt.speculative.dspark_components.dspark_draft import make_next_draft_input
@@ -57,8 +56,8 @@ logger = logging.getLogger(__name__)
 
 SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": (
-        "afb5a5564978f8be",
-        "6a28a7fcbbf37cd4",
+        "c137363b2bb43a42",
+        "a8c992b6ec63bb7f",
     ),
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "c46daa5fb47faa75",
@@ -537,24 +536,25 @@ class DSparkRuntime:
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        verify.build_row_inputs(
-            host_tree, logits_output=logits_output, barrier=grammar_barrier
-        )
-        target_logits = logits_output.next_token_logits
-        # Without a stage the adjust only returns the batch's info, which would
-        # replace a simulated greedy accept's stand-in (taken only without a stage).
-        if verify.facts.edits_logits:
-            # run_compact scatters its rows back to (bs * chain_len), so the rows
-            # line up with the verify ids on both verify paths.
-            target_logits, sampling_info = verify.adjust(
-                target_logits, verify_ids_2d, positions=verify_window.positions_2d
-            )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        # run_compact scatters its rows back to (bs * chain_len), so the rows
+        # line up with the verify ids on both verify paths.
+        target_logits, info = verify.adjust(
+            logits_output,
+            draft_tokens=verify_ids_2d,
+            positions=verify_window.positions_2d,
+            host_tree=host_tree,
+            barrier=grammar_barrier,
+        )
+        # Without a stage, adjust returns the batch's info, which would replace
+        # a simulated greedy accept's stand-in.
+        if verify.facts.edits_logits:
+            sampling_info = info
         region_accept = None
         if (
             not folded_accept
@@ -575,9 +575,10 @@ class DSparkRuntime:
                 target_logits=target_logits,
                 target_hidden=logits_output.hidden_states,
             )
-        # The accept and its commits ran in a graph: the verify graph's fold or the
-        # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
+        if graph_accept:
+            # Graph accepts need no logits-editing stage, so commit never cuts them.
+            assert not verify.facts.edits_logits
         if region_accept is not None:
             accept = region_accept
         else:
@@ -594,13 +595,7 @@ class DSparkRuntime:
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
-            # The graph accepts never run with a custom logit processor: it
-            # adjusts the logits.
-            verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
-        verify.commit(
-            VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
-            logits_output=logits_output,
-        )
+        accept = verify.commit(accept, logits_output=logits_output)
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,
@@ -818,14 +813,11 @@ SGLANG_READS = {
     ),
     "srt/sampling/sampling_pipeline.py": (
         "adjust",
-        "build_row_inputs",
         "commit",
         "needs_host_tree",
         "plan_verify",
-        "restrict_chain_accept_to_first_row",
     ),
     "srt/sampling/verify_accept.py": (
-        "VerifyAccept",
         "correct_len",
         "bonus",
         "cap_trim_lens",

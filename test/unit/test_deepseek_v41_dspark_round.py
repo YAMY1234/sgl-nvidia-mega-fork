@@ -19,18 +19,8 @@ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime
 
 
-def _host_envs(monkeypatch, *, legacy=False):
-    fields = {
-        name: getattr(runtime.envs, name)
-        for name in (
-            "SGLANG_SIMULATE_ACC_LEN",
-            "SGLANG_SIMULATE_ACC_GREEDY",
-            "SGLANG_DSPARK_SIMULATE_FOLD",
-        )
-    }
-    if legacy:
-        fields["SGLANG_DSPARK_DEFER_CONTEXT_KV"] = NS(get=lambda: True)
-    monkeypatch.setattr(runtime, "envs", NS(**fields))
+def _host_moved_code(monkeypatch, *, legacy=False):
+    monkeypatch.setattr(runtime, "find_spec", lambda name: object() if legacy else None)
 
 
 def _batch(bs=2, *, mode=ForwardMode.DECODE, facts=None, **changes):
@@ -271,7 +261,7 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
 def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
     monkeypatch, device, widths, reason, legacy, simulate
 ):
-    _host_envs(monkeypatch, legacy=legacy)
+    _host_moved_code(monkeypatch, legacy=legacy)
     names = runtime.DSPARK_BINDINGS
     scalar = torch.zeros(1, dtype=torch.int64) if simulate else None
     rng = torch.Generator().manual_seed(7) if simulate else None
@@ -351,7 +341,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
 def test_scheduler_allocates_pools_before_the_first_target_owner(
     monkeypatch, simulate_fold
 ):
-    _host_envs(monkeypatch)
+    _host_moved_code(monkeypatch)
     from sglang.srt.layers.attention.dsv4 import unified_kv_gate
 
     from sgl_nvidia_mega.deepseek_v41.dspark import deferred_draft_kv

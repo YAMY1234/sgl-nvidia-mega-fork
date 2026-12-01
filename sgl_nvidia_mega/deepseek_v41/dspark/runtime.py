@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import torch
@@ -125,7 +126,10 @@ class DSparkRuntime:
         parallel = get_parallel()
         self._build_refusal = (
             "the host retains the stock DSpark deferred KV implementation"
-            if hasattr(envs, "SGLANG_DSPARK_DEFER_CONTEXT_KV")
+            if find_spec(
+                "sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv"
+            )
+            is not None
             else "verify is not static"
             if self._verify_planner.mode_value != "static"
             else "attention DP owns different local batches"
@@ -849,7 +853,9 @@ SGLANG_READS = {
     "srt/speculative/spec_sampling_mask.py": ("SpeculativeSamplingMaskCapture",),
 }
 SGLANG_OPTIONAL_READS = {
-    "srt/environ.py": ("SGLANG_DSPARK_DEFER_CONTEXT_KV",),
+    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py": (
+        "DeferredDraftKVStore",
+    ),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
         "DSparkAdmission",
         "GraphOwner",

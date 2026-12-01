@@ -217,8 +217,14 @@ class VerifyExecutor(TargetVerifyExecutor):
 SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:_note_blockwise_rejection": "02718e47bbde4eea",
     "srt/speculative/dspark_components/dspark_verify.py:_blockwise_rejection_applies": "b16dcd0193e3353c",
-    "srt/speculative/dspark_components/dspark_verify.py:accept_draft_tokens": "cc3cdbc4ad7c7ff4",
-    "srt/speculative/dspark_components/dspark_verify.py:TargetVerifyExecutor.accept_and_finalize": "9b88a81ac05b01f5",
+    "srt/speculative/dspark_components/dspark_verify.py:accept_draft_tokens": (
+        "cc3cdbc4ad7c7ff4",
+        "bd49e45c33cdf883",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py:TargetVerifyExecutor.accept_and_finalize": (
+        "9b88a81ac05b01f5",
+        "245144b54b2f3daf",
+    ),
 }
 
 SGLANG_MOVED_TO = {

@@ -55,7 +55,10 @@ logger = logging.getLogger(__name__)
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "afb5a5564978f8be",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": (
+        "afb5a5564978f8be",
+        "6a28a7fcbbf37cd4",
+    ),
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "c46daa5fb47faa75",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "677aed8688637f51",

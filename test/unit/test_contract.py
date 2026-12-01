@@ -11,6 +11,8 @@ A module whose stock step mirrors an SGLang function lists it in ``SGLANG_MIRROR
 with the digest of its code, so a changed branch fails here too. Code moved out of
 SGLang into the package is listed in ``SGLANG_MOVED`` the same way: while SGLang still
 defines it, both copies must be the same code; once SGLang drops it, the pin retires.
+A moved-code pin also accepts a tuple of digests where supported SGLangs differ,
+including shared stock remainders after a partial move.
 A DFlash runtime declares the worker names it binds (``DFLASH_BINDINGS``) and the
 guard values it serves (``DFLASH_GUARDS``); SGLang's DFlash binding must bind and
 guard each by name. A file that moved between SGLang versions is named newest first,
@@ -505,7 +507,7 @@ def test_code_moved_from_sglang_matches_while_sglang_keeps_it(path, key, digest)
     got = mirror_digest(files[0], qualname) if len(files) == 1 else None
     if got is None:
         pytest.skip(f"SGLang no longer defines {key}; {_id(path)} owns it")
-    assert got == digest, (
+    assert got in ((digest,) if isinstance(digest, str) else digest), (
         f"SGLang changed {key}, which {_id(path)} moved here: port the change to "
         f"the package's copy, then pin {got!r} in its SGLANG_MOVED"
     )

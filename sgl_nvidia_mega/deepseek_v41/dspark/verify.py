@@ -411,7 +411,10 @@ def build_chain_accept(
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "7ef8512f41c9b673",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": (
+        "7ef8512f41c9b673",
+        "3176c2ef6f463b4c",
+    ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "8e1b2852bcbd4db0",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "462357ae9ddd1793",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
@@ -419,10 +422,19 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "b090f895e2eb2f65",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "16a7931956b861d3",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "dc302d50a8dfa8f2",
-    "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "b8c3ee8e69c47163",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": (
+        "dc302d50a8dfa8f2",
+        "de954e1a77c02bc7",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": (
+        "b8c3ee8e69c47163",
+        "346f9ca744f7eb29",
+    ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "a040c2fabc3a2966",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": (
+        "a040c2fabc3a2966",
+        "6439513f60924b64",
+    ),
 }
 
 

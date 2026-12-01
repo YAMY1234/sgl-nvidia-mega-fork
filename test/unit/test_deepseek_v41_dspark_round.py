@@ -45,6 +45,7 @@ def _runtime():
     )
     obj._build_refusal = ""
     obj._declines = set()
+    obj._metadata = NS(device="cpu")
     obj._binding = NS(start_round=Mock())
     return obj
 
@@ -192,6 +193,7 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
         "mamba_commit"
     )
     obj._commit_hidden = lambda **kw: order.append("hidden_commit")
+    obj._publish_acceptance = lambda new_seq_lens, **kw: kw["on_publish"](new_seq_lens)
     obj._verify_inputs_ready = obj._simulated_correct_len = obj._verify_epilogue = (
         obj._deferred_draft_kv
     ) = None
@@ -231,3 +233,46 @@ def test_eager_round_orders_verify_commit_publication_and_hidden(monkeypatch):
         result.block_accept_lens, accept.correct_len + 1 + accept.cap_trim_lens
     )
     assert logits.hidden_states is None
+
+
+def test_binding_constructs_the_runtime_with_only_declared_worker_reads(monkeypatch):
+    names = runtime.DSPARK_BINDINGS
+    target_runner = NS(model_config=NS(hf_text_config=NS(model_type="deepseek_v41")))
+    target = NS(model_runner=target_runner, random_seed=7)
+    worker = NS(
+        device="cpu",
+        gamma=2,
+        verify_num_draft_tokens=3,
+        _target_worker=target,
+        model_runner=target_runner,
+        draft_model_runner=NS(),
+        draft_model=torch.nn.Linear(1, 1),
+        _kv_injector=object(),
+        _tp_sync=object(),
+        _draft_context=nullcontext,
+        _verify_planner=NS(mode_value="static"),
+        _observers=object(),
+        _observe_acceptance=lambda **kw: None,
+        _commit_target_mamba_states_after_verify=lambda **kw: None,
+        _verify_executor=NS(commit_hidden=lambda **kw: None),
+        _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
+        _draft_sampler=None,
+    )
+    monkeypatch.setattr(
+        runtime, "get_parallel", lambda: NS(attn_dp_enabled=False, pp_size=1, tp_rank=0)
+    )
+    monkeypatch.setattr(
+        runtime,
+        "get_exec",
+        lambda: NS(graph=NS(cuda_graph_config=NS(decode=NS(bs=[1, 2])))),
+    )
+    monkeypatch.setattr(
+        runtime, "get_spec", lambda: NS(speculative_use_block_verification=False)
+    )
+    with runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(0):
+        obj = runtime.DSparkRuntime(
+            host.DSparkBinding(worker, names), NS(widths=(3, 6))
+        )
+    assert not obj.admission.batch_sizes
+    assert obj._build_refusal == "CUDA graphs are unavailable"
+    assert not hasattr(worker, "_metadata")

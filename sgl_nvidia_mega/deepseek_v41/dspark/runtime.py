@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left
 from types import SimpleNamespace
 
 import torch
+from sglang.srt.configs.model_config import uses_compressed_kv_attention
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
     DSparkAdmission,
-    GraphMetadataPhaseAdapter,
     GraphOwner,
 )
+from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -27,6 +30,18 @@ from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyE
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 
+from sgl_nvidia_mega.deepseek_v41.dspark.deferred_draft_kv import (
+    maybe_build_deferred_draft_kv,
+)
+from sgl_nvidia_mega.deepseek_v41.dspark.early_verify_metadata import (
+    STAGED_SLOTS,
+    VerifyInputSources,
+)
+from sgl_nvidia_mega.deepseek_v41.dspark.metadata import (
+    DraftMetadataAdapter,
+    MetadataState,
+    TargetMetadataAdapter,
+)
 from sgl_nvidia_mega.deepseek_v41.dspark.protocol import DSPARK_BINDINGS, DSPARK_GUARDS
 from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
@@ -35,64 +50,14 @@ from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpil
 
 logger = logging.getLogger(__name__)
 
-SGLANG_READS = {
-    "srt/arg_groups/fields/*.py": (
-        "attn_dp_enabled",
-        "pp_size",
-        "speculative_use_block_verification",
-    ),
-    "srt/environ.py": ("SGLANG_SIMULATE_ACC_GREEDY", "SGLANG_SIMULATE_ACC_LEN", "envs"),
-    "srt/managers/utils.py": ("GenerationBatchResult",),
-    "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec", "tp_rank"),
-    "srt/sampling/sampling_batch_info.py": (
-        "SamplingBatchInfo",
-        "all_greedy",
-        "any_greedy",
-        "edits_logits",
-        "facts",
-        "greedy",
-        "truncates",
-    ),
-    "srt/sampling/verify_accept.py": ("VerifyAccept",),
-    "srt/speculative/dflash_info_v2.py": ("DFlashDraftInputV2",),
-    "srt/speculative/draft_worker_common.py": ("build_block_pos_offsets",),
-    "srt/speculative/dspark_components/dspark_draft.py": ("make_next_draft_input",),
-    "srt/speculative/dspark_components/dspark_observability.py": ("InfoSegment",),
-    "srt/speculative/dspark_components/dspark_planner.py": (
-        "alloc_verify_window",
-        "mode_value",
-        "resolve_verify_token_budget",
-        "schedule_layout",
-        "should_run_compact",
-    ),
-    "srt/speculative/dspark_components/dspark_verify.py": (
-        "TargetVerifyExecutor",
-        "accept_and_finalize",
-        "begin_simulated_step",
-        "run_compact",
-        "run_non_compact",
-        "verify_epilogue",
-    ),
-    "srt/speculative/host_verify_tree.py": ("HostVerifyTree",),
-    "srt/speculative/spec_sampling_mask.py": ("SpeculativeSamplingMaskCapture",),
-}
-SGLANG_OPTIONAL_READS = {
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
-        "DSparkAdmission",
-        "GraphMetadataPhaseAdapter",
-        "GraphOwner",
-        "admits",
-        "pull",
-        "set_owner_factory",
-        "start_round",
-        "stock_tail",
-    )
-}
 
 SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "be231931137782e2",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "c46daa5fb47faa75",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "677aed8688637f51",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._begin_simulated_step_ahead": "3141f778ed2b500c",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._stage_target_verify_metadata": "e3e47239f023fda1",
 }
 
 
@@ -122,6 +87,8 @@ class DSparkRuntime:
             "commit_target_mamba_states"
         )
         self._commit_hidden = pull("commit_hidden")
+        self._publish_acceptance = pull("publish_acceptance")
+        self._metadata = None
         self._proposer = SimpleNamespace(
             propose=pull("propose"), draft_block_ids_view=pull("draft_block_ids_view")
         )
@@ -138,7 +105,7 @@ class DSparkRuntime:
         self._simulate_acc_greedy = (
             self._simulate_acc_len > 0 and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
         )
-        self._sim_draw_ahead = False
+        self._sim_draw_ahead = self._simulated_correct_len is not None
         self._verify_inputs_ready = None
         self._verify_epilogue = None
         self._deferred_draft_kv = None
@@ -148,7 +115,7 @@ class DSparkRuntime:
         self.num_sim_draws_ahead = 0
         self.num_relayed_in_graph_steps = 0
         self._declines = set()
-        self._capture_bs = tuple(get_exec().graph.cuda_graph_config.decode.bs)
+        self._capture_bs = tuple(sorted(get_exec().graph.cuda_graph_config.decode.bs))
         parallel = get_parallel()
         self._build_refusal = (
             "verify is not static"
@@ -173,11 +140,45 @@ class DSparkRuntime:
             block_verification=get_spec().speculative_use_block_verification,
         )
         widths = (
-            frozenset(range(1, max(self._capture_bs) + 1))
+            frozenset(
+                bs
+                for bs in range(1, max(self._capture_bs) + 1)
+                if self._capture_bs[bisect_left(self._capture_bs, bs)]
+                * self.verify_num_draft_tokens
+                in built.widths
+            )
             if not self._build_refusal
             else frozenset()
         )
         self.admission = DSparkAdmission(batch_sizes=widths, sampled_batch_sizes=widths)
+        if not self._build_refusal:
+            draft_built = built_megakernel(self.draft_model)
+            self._metadata = MetadataState(
+                device=self.device,
+                target_runner=self.model_runner,
+                draft_built=draft_built,
+                captured_req_width=self.verify_num_draft_tokens,
+                unified_kv=is_unified_kv_triton(),
+                host_metadata=(
+                    self.model_runner.lora_manager is not None
+                    or get_exec().overlap.enable_two_batch_overlap
+                ),
+            )
+            self._verify_inputs_ready = self._metadata.inputs_ready
+            self.graph_owners.reserve_inputs("target", STAGED_SLOTS)
+            self._deferred_draft_kv = maybe_build_deferred_draft_kv(
+                static_verify=True,
+                draft_is_moe=uses_compressed_kv_attention(
+                    self.draft_model_runner.model_config.hf_config
+                ),
+                max_bs=max(self._capture_bs),
+                stride=self.verify_num_draft_tokens,
+                device=self.device,
+                kv_injector=self._kv_injector,
+                target_built=built,
+                draft_built=draft_built,
+            )
+            self._metadata.deferred = self._deferred_draft_kv
         if not self._build_refusal:
             self._verify_epilogue = VerifyEpilogue(
                 max_bs=max(self._capture_bs),
@@ -186,6 +187,8 @@ class DSparkRuntime:
                 tp_sync=self._tp_sync,
                 simulated_correct_len=self._simulated_correct_len,
                 simulate_fold=True,
+                deferred_draft_kv=self._deferred_draft_kv,
+                future_relay=pull("relay_lease")(),
                 commit_ctx=CommitContext(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -213,16 +216,22 @@ class DSparkRuntime:
 
     def _target_owner(self, key):
         return GraphOwner(
-            "plugin", self._verify_epilogue.capture_hook, GraphMetadataPhaseAdapter()
+            "plugin",
+            self._verify_epilogue.capture_hook,
+            TargetMetadataAdapter(self._metadata),
         )
 
     def _draft_owner(self, key):
         return GraphOwner(
-            "plugin", self.graph_owners.stock_tail("draft"), GraphMetadataPhaseAdapter()
+            "plugin",
+            self.graph_owners.stock_tail("draft"),
+            DraftMetadataAdapter(self._metadata),
         )
 
     def capture_draft_graphs(self, capture_stock, *, capture_decode_cuda_graph):
         capture_stock(capture_decode_cuda_graph=capture_decode_cuda_graph)
+        if self._deferred_draft_kv is not None:
+            self._deferred_draft_kv.disarm()
 
     def _unserved(self, batch, coordination_plan):
         if self._build_refusal:
@@ -248,10 +257,12 @@ class DSparkRuntime:
         )
 
     def finish_previous_round(self):
-        pass
+        if self._metadata is not None:
+            self._metadata.finish()
 
     def reset_cache(self):
-        pass
+        if self._metadata is not None:
+            self._metadata.reset()
 
     def _sampling_graph_eligible(
         self,
@@ -275,8 +286,19 @@ class DSparkRuntime:
             )
         )
 
-    def _future_relay_in_graph(self, **kwargs):
-        return None
+    def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
+        """The FutureMap relay this step's static graph already scattered into
+        (SGLANG_OPT_DSV41_DSPARK_POST_FOLD), or None for the host scatter."""
+        epilogue = self._verify_executor.verify_epilogue
+        if epilogue is None or run_compact or not folded_accept:
+            return None
+        relay = epilogue.future_relay
+        if relay is None or not relay.adopted:
+            return None
+        self.num_relayed_in_graph_steps += 1
+        if self.num_relayed_in_graph_steps == 1:
+            logger.info("Seq lens and bonus relayed by the verify graph (first step).")
+        return relay
 
     def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
         in_graph = (
@@ -366,6 +388,9 @@ class DSparkRuntime:
                 target_model=target_model,
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
+                before_forward=self._deferred_draft_kv.before_draft_forward
+                if self._deferred_draft_kv is not None
+                else None,
             )
         if self._verify_inputs_ready is not None:
             self._stage_target_verify_metadata(
@@ -566,13 +591,17 @@ class DSparkRuntime:
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
         )
-        if relay is not None:
-            relay.published_seq_lens = accept.new_seq_lens
-        if on_publish is not None:
-            if confidence is not None:
-                on_publish(accept.new_seq_lens, confidence=confidence)
-            else:
-                on_publish(accept.new_seq_lens)
+        next_draft_input = make_next_draft_input(
+            bonus_tokens=accept.bonus,
+            new_seq_lens=accept.new_seq_lens,
+        )
+        self._publish_acceptance(
+            accept.new_seq_lens,
+            on_publish=on_publish,
+            bonus_tokens=next_draft_input.bonus_tokens,
+            confidence=confidence,
+            relayed=relay is not None,
+        )
 
         self._commit_target_mamba_states_after_verify(
             batch=batch,
@@ -625,12 +654,6 @@ class DSparkRuntime:
             dp_tier_num_tokens=None,
         )
 
-        next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
-            new_seq_lens=accept.new_seq_lens,
-        )
-        if relay is not None:
-            relay.published_bonus = next_draft_input.bonus_tokens
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.out_tokens.reshape(-1),
@@ -646,3 +669,151 @@ class DSparkRuntime:
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
         )
+
+    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
+        """Issued before the draft launch (neither write depends on it); a step that
+        turns out not fold-eligible ignores the sim bonus buffers."""
+        executor = self._verify_executor
+        executor.begin_simulated_step()
+        epilogue = executor.verify_epilogue
+        if epilogue is not None and epilogue.simulate_fold:
+            epilogue.begin_sim_bonus(
+                bs,
+                (
+                    None
+                    if simulate_bonus_sampling_info is None
+                    else simulate_bonus_sampling_info.temperatures[:bs]
+                ),
+            )
+        self.num_sim_draws_ahead += 1
+        if self.num_sim_draws_ahead == 1:
+            logger.info(
+                "Simulated acceptance drawn ahead of the draft launch (first step)."
+            )
+
+    def _stage_target_verify_metadata(self, *, batch, verify_window, seq_lens_cpu):
+        self._metadata.stage_verify_metadata_early(
+            sources=VerifyInputSources(
+                positions=verify_window.positions_2d.reshape(-1),
+                out_cache_loc=verify_window.verify_cache_loc,
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=batch.seq_lens,
+            ),
+            max_seq_len=int(seq_lens_cpu.max())
+            if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+            else None,
+            after=self._verify_inputs_ready,
+        )
+
+
+SGLANG_READS = {
+    "srt/arg_groups/fields/*.py": (
+        "attn_dp_enabled",
+        "enable_two_batch_overlap",
+        "pp_size",
+        "speculative_use_block_verification",
+    ),
+    "srt/configs/model_config.py": ("uses_compressed_kv_attention",),
+    "srt/environ.py": ("SGLANG_SIMULATE_ACC_GREEDY", "SGLANG_SIMULATE_ACC_LEN", "envs"),
+    "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel",),
+    "srt/layers/attention/dsv4/unified_kv_gate.py": ("is_unified_kv_triton",),
+    "srt/managers/schedule_batch.py": (
+        "forward_iter",
+        "req_pool_indices",
+        "reqs",
+        "sampling_info",
+        "seq_lens",
+        "seq_lens_cpu",
+        "spec_info",
+        "spec_verify_tier_num_tokens",
+    ),
+    "srt/managers/utils.py": ("GenerationBatchResult",),
+    "srt/model_executor/model_runner.py": (
+        "lora_manager",
+        "model",
+        "model_config",
+        "ngram_embedding_manager",
+        "req_to_token_pool",
+        "sampling_pipeline",
+        "token_to_kv_pool",
+    ),
+    "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec", "tp_rank"),
+    "srt/sampling/sampling_batch_info.py": (
+        "SamplingBatchInfo",
+        "all_greedy",
+        "any_greedy",
+        "edits_logits",
+        "facts",
+        "greedy",
+        "truncates",
+    ),
+    "srt/sampling/sampling_pipeline.py": (
+        "adjust",
+        "build_row_inputs",
+        "commit",
+        "needs_host_tree",
+        "plan_verify",
+        "restrict_chain_accept_to_first_row",
+    ),
+    "srt/sampling/verify_accept.py": ("VerifyAccept",),
+    "srt/speculative/dflash_info_v2.py": ("DFlashDraftInputV2",),
+    "srt/speculative/draft_worker_common.py": ("build_block_pos_offsets",),
+    "srt/speculative/dspark_components/dspark_draft.py": (
+        "DraftProposal",
+        "acceptance_features",
+        "confidence",
+        "confidence_raw",
+        "draft_block",
+        "draft_block_ids",
+        "draft_tokens",
+        "folded",
+        "greedy_mask",
+        "make_next_draft_input",
+        "propose(before_forward)",
+        "verify_ids",
+    ),
+    "srt/speculative/dspark_components/dspark_observability.py": (
+        "InfoSegment",
+        "begin_step",
+        "observe_verify_step",
+        "segment",
+    ),
+    "srt/speculative/dspark_components/dspark_planner.py": (
+        "alloc_verify_window",
+        "mode_value",
+        "resolve_verify_token_budget",
+        "schedule_layout",
+        "should_run_compact",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py": (
+        "TargetVerifyExecutor",
+        "accept_and_finalize",
+        "begin_simulated_step",
+        "run_compact",
+        "run_non_compact",
+        "verify_epilogue",
+    ),
+    "srt/speculative/host_verify_tree.py": ("HostVerifyTree",),
+    "srt/speculative/spec_sampling_mask.py": ("SpeculativeSamplingMaskCapture",),
+}
+SGLANG_OPTIONAL_READS = {
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
+        "DSparkAdmission",
+        "GraphOwner",
+        "admits",
+        "pull",
+        "reserve_inputs",
+        "set_owner_factory",
+        "start_round",
+        "stock_tail",
+    )
+}
+
+SGLANG_MOVED_TO = {
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "DSparkRuntime._round",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "DSparkRuntime._sampling_graph_eligible",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "DSparkRuntime._block_accept_lens",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "DSparkRuntime._future_relay_in_graph",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._begin_simulated_step_ahead": "DSparkRuntime._begin_simulated_step_ahead",
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._stage_target_verify_metadata": "DSparkRuntime._stage_target_verify_metadata",
+}

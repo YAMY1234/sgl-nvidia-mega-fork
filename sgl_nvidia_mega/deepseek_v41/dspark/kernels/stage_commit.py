@@ -80,5 +80,3 @@ SGLANG_MOVED = {
     "kernels/ops/speculative/dspark/stage_commit.py:_stage_commit_kernel": "2ec3a7c7ce1f9b36",
     "kernels/ops/speculative/dspark/stage_commit.py:stage_commit": "677f398cc7f9be26",
 }
-
-SGLANG_READS = {}

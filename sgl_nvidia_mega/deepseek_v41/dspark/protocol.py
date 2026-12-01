@@ -5,6 +5,8 @@
 DSPARK_BINDINGS = frozenset(
     {
         "graph_owners",
+        "relay_lease",
+        "publish_acceptance",
         "device",
         "gamma",
         "verify_num_draft_tokens",

@@ -267,7 +267,16 @@ SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("graph_capture",),
     "srt/sampling/sampling_batch_info.py": ("SamplingFacts",),
     "srt/sampling/verify_accept.py": ("ChainAccept",),
-    "srt/speculative/dspark_components/dspark_draft.py": ("DraftBlockResult",),
+    "srt/speculative/dspark_components/dspark_draft.py": (
+        "DraftBlockResult",
+        "greedy_mask",
+        "temperatures",
+    ),
+    "srt/speculative/dspark_components/dspark_draft_sampler.py": (
+        "greedy_draft",
+        "params",
+        "step_logits",
+    ),
     "srt/speculative/dspark_components/dspark_verify.py": ("accept_draft_tokens",),
     "srt/speculative/spec_tp_sync.py": ("SpecTpSync", "SpecTpSyncSite"),
 }

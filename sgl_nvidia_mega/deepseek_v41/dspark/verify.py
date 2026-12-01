@@ -281,6 +281,13 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         )
         return True
 
+    def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
+        if self.future_relay is None:
+            return
+        rows = req_pool_indices[:bs].to(torch.int64)
+        self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
+        self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
+
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
         """commit_lens + cap_trim_lens from the in-graph accept, or None."""
         if self.block_accept_lens_buf is None:
@@ -414,6 +421,7 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "dc302d50a8dfa8f2",
     "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "b8c3ee8e69c47163",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
 }
 
 SGLANG_READS = {
@@ -448,4 +456,18 @@ SGLANG_READS = {
         "enabled",
         "sync",
     ),
+}
+
+SGLANG_MOVED_TO = {
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "VerifyEpilogue._static_epilogue",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "VerifyEpilogue.run_static",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "VerifyEpilogue._accept_static_greedy",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "VerifyEpilogue.engram_history",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": "VerifyEpilogue._static_accept_tail",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "VerifyEpilogue._log_accept_tail",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "VerifyEpilogue._commit_engram_history",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "VerifyEpilogue.read_block_accept_lens",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "VerifyEpilogue._accept",
+    "srt/speculative/dspark_components/dspark_verify.py:build_chain_accept": "build_chain_accept",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "VerifyEpilogue._scatter_future_relay",
 }

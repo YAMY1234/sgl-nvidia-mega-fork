@@ -19,6 +19,9 @@ SGLang one-shot plane, so it keeps its own process.
   torch reference; unchanged over 50 back-to-back calls of mixed row counts and over 20
   replays of one CUDA graph with a late rank.
 
+The two tests share one torchrun process, in order: two_shot must run after
+wo_b_publish, because two_shot registers SGLang's comm plane process-wide.
+
 Run with ``python test/kernels/test_deepseek_v41_hops.py --num-gpu 4 -s``.
 """
 
@@ -34,6 +37,11 @@ from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
 from sgl_nvidia_mega.deepseek_v41.spec import NUMERICS
+
+pytestmark = pytest.mark.skipif(
+    "RANK" not in os.environ,
+    reason="run via torchrun: python test/kernels/test_deepseek_v41_hops.py --num-gpu 4 -s",
+)
 
 # ----------------------------------------------------------------- wo_b publish (hop A)
 
@@ -106,6 +114,7 @@ def _flashinfer_gemm(linear, qa, tactic):
     """FlashInfer's own low-latency GEMM with ``tactic`` (output, valid tactics); past 8
     rows, which its runner refuses, the same kernel launched by mxfp8_ll."""
     from flashinfer.gemm import gemm_base
+    from flashinfer.utils import _get_cache_buf
 
     from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
 
@@ -120,7 +129,8 @@ def _flashinfer_gemm(linear, qa, tactic):
     runner = gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(
         major * 10 + minor, True
     )
-    workspace = gemm_base._get_cache_buf(
+    # FlashInfer 0.7.4 dropped the re-export from gemm_base; flashinfer.utils has it in 0.7.x
+    workspace = _get_cache_buf(
         "mm_mxfp8_workspace", gemm_base.DEFAULT_WORKSPACE_SIZE, a.device
     )
     inputs = [

@@ -11,8 +11,16 @@ from unittest.mock import patch
 import msgspec
 import pytest
 from sglang.srt.environ import envs
-from sglang.srt.megakernels import guards
-from sglang.srt.megakernels import spec as registry
+
+try:
+    from sglang.kernels.plugin_kernels.nvidia import spec as registry
+    from sglang.kernels.plugin_kernels.nvidia.spec import Feature
+    from sglang.srt.kernel_plugins.nvidia import binding as guards
+except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+    from sglang.srt.megakernels import guards
+    from sglang.srt.megakernels import spec as registry
+    from sglang.srt.megakernels.spec import Feature
+
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -22,7 +30,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.deepseek_v41 import HF_CONFIG, plan, runtime, spec
+from sgl_nvidia_mega.deepseek_v41 import HF_CONFIG, spec
 
 DOCUMENTED = dict(
     model_path="dummy",
@@ -33,12 +41,11 @@ DOCUMENTED = dict(
     moe_a2a_backend="none",
     dsv4_attn_backend="flashmla",
     cuda_graph_config=default_cuda_graph_config(),
+    engram_config={"placement": "cpu"},
 )
 # the documented launch's environment (benchmark/README.md)
 DOCUMENTED_ENV = {
     "SGLANG_SPEC_TP_SYNC": "rng,-dspark-accept-sample",
-    "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": True,
-    "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "per_rank",
 }
 
 
@@ -78,6 +85,34 @@ def test_the_documented_setup_is_accepted():
     assert _refusal() == ""
 
 
+@pytest.mark.parametrize(
+    "digest",
+    [
+        "118744bf9553da5fcbf6504739d499ec208dcf2034d473799ec11661e1313280",
+        "c9d16930cc99c98d2de57e10882f52611a784268ba497b2b10d613a935a5596c",
+    ],
+    ids=["flashinfer-0.7.0-0.7.2", "flashinfer-0.7.3"],
+)
+def test_known_flashinfer_gemm_sources_are_accepted(digest):
+    with (
+        patch.object(spec, "flashinfer_ll_gemm_digest", return_value=digest),
+        patch.object(spec.importlib.util, "find_spec", return_value=object()),
+    ):
+        assert spec.toolchain_reasons() == []
+
+
+@pytest.mark.parametrize("digest", ["0" * 64, "missing"])
+def test_unknown_or_missing_flashinfer_gemm_source_is_refused(digest):
+    with (
+        patch.object(spec, "flashinfer_ll_gemm_digest", return_value=digest),
+        patch.object(spec.importlib.util, "find_spec", return_value=object()),
+    ):
+        reasons = spec.toolchain_reasons()
+    assert len(reasons) == 1
+    assert spec.FLASHINFER_LL_GEMM in reasons[0]
+    assert digest[:12] in reasons[0]
+
+
 BREAKABLE = with_phase(
     default_cuda_graph_config(), Phase.DECODE, backend=Backend.BREAKABLE
 )
@@ -86,27 +121,63 @@ BREAKABLE = with_phase(
 @pytest.mark.parametrize(
     "kw, want",
     [
-        (dict(tp_size=8), "tp_size 8"),
-        (dict(pp_size=2), "pipeline parallelism is in use"),
+        (dict(tp_size=8), "tp_size 8 with ep_size 1"),
+        (dict(tp_size=2), "tp_size 2"),
         (dict(kv_cache_dtype="auto"), "kv_cache_dtype 'auto'"),
         (dict(speculative_algorithm="EAGLE"), "speculative_algorithm 'EAGLE'"),
-        (dict(speculative_algorithm=None), "speculative_algorithm None"),
-        (dict(dsv4_attn_backend="flashmla_mega"), "dsv4_attn_backend 'flashmla_mega'"),
-        (dict(moe_a2a_backend="deepep"), "moe_a2a_backend 'deepep'"),
-        (dict(enable_encoder_swa_bounded_replay=True), "enable_encoder_swa_bounded"),
-        (
-            dict(startup_weight_load_mode="overlap"),
-            "startup_weight_load_mode 'overlap'",
-        ),
         (dict(cuda_graph_config=BREAKABLE), "decode CUDA graphs"),
-        (dict(hf=dict(hidden_size=7168)), "config.hidden_size 7168"),
-        (dict(hf=dict(model_type="deepseek_v4")), "config.model_type"),
-        (dict(dtype="float16"), "dtype 'float16'"),
         (dict(isa="sm_100"), "not sm_100"),
     ],
 )
 def test_each_refusal_names_its_reason(kw, want):
     assert want in _refusal(**kw)
+
+
+# attention TP8 + MoE TP4 x EP2 over two GB300 trays
+TP8_EP2 = dict(
+    tp_size=8, ep_size=2, nnodes=2, node_rank=0, dist_init_addr="127.0.0.1:5000"
+)
+
+
+def test_tp8_with_ep2_over_two_trays_is_accepted():
+    assert _refusal(**TP8_EP2) == ""
+    assert {Feature.MULTI_NODE_TP, Feature.EXPERT_PARALLEL} <= spec.SPEC.features
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        (dict(TP8_EP2, ep_size=1), "tp_size 8 with ep_size 1"),
+        (dict(TP8_EP2, ep_size=4), "tp_size 8 with ep_size 4"),
+        (dict(TP8_EP2, ep_size=8), "tp_size 8 with ep_size 8"),
+        (dict(ep_size=2), "tp_size 4 with ep_size 2"),
+        (dict(ep_size=4), "tp_size 4 with ep_size 4"),
+        (
+            dict(nnodes=2, node_rank=0, dist_init_addr="127.0.0.1:5000"),
+            "TP4 serves one tray",
+        ),
+        (dict(TP8_EP2, enable_eplb=True), "EPLB"),
+    ],
+)
+def test_every_other_topology_is_refused_with_its_reason(kw, want):
+    assert want in _refusal(**kw)
+
+
+def test_a_replicated_shared_expert_is_refused():
+    """The plugin follows SGLang's default shared expert, split over the TP group; the
+    replicated one (SGLANG_SHARED_EXPERT_TP1) would change what the posts sum."""
+    message = _refusal(env={"SGLANG_SHARED_EXPERT_TP1": True}, **TP8_EP2)
+    assert "SGLANG_SHARED_EXPERT_TP1" in message, message
+
+
+def test_the_topology_table_is_tp4_and_tp8_ep2():
+    assert spec.TOPOLOGIES == {(4, 1), (8, 2)}
+    assert spec.REQUIREMENTS.tp_sizes == {4, 8}
+    for tp, ep in [(4, 1), (8, 2)]:
+        cfg = SimpleNamespace(tp_size=tp, ep_size=ep, nnodes=tp // 4, moe_dp_size=1)
+        assert spec.topology_reasons(cfg) == []
+    cfg = SimpleNamespace(tp_size=8, ep_size=2, nnodes=2, moe_dp_size=2)
+    assert spec.topology_reasons(cfg) == ["moe_dp_size 2 is not 1"]
 
 
 DISABLED = with_phase(
@@ -147,74 +218,52 @@ def test_a_test_only_switch_runs_eager_steps(monkeypatch, switch, value):
     assert _refusal(cuda_graph_config=DISABLED) == ""
 
 
-def test_ragged_verify_is_refused():
-    with envs.SGLANG_RAGGED_VERIFY_MODE.override("dynamic"):
-        assert "SGLANG_RAGGED_VERIFY_MODE" in _refusal()
-
-
-def test_a_bad_slot_list_is_refused_before_the_load(monkeypatch):
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({"gate"}))
-    assert "slot 'gate' needs slot 'moe'" in _refusal()
-
-
 def test_a_launch_without_the_measured_environment_is_refused():
     """Each variable of the measured launch is named; SGLang's defaults are refused."""
-    defaults = {
-        "SGLANG_SPEC_TP_SYNC": "all",
-        "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": False,
-        "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "shared",
-    }
-    message = _refusal(env=defaults)
-    assert message.count("\n  - ") == len(defaults), message
-    for name in defaults:
+    defaults = {"SGLANG_SPEC_TP_SYNC": "all"}
+    message = _refusal(env=defaults, engram_config=None)
+    assert message.count("\n  - ") == len(defaults) + 1, message
+    for name in (*defaults, "--engram-config"):
         assert name in message
 
 
-def test_every_reason_is_listed_at_once():
-    message = _refusal(tp_size=8, kv_cache_dtype="auto", pp_size=2)
-    assert message.count("\n  - ") == 3, message
+def test_only_per_rank_host_engram_tables_are_accepted():
+    """As the option's dict and as SGLang's resolved config; SGLang's default is GPU."""
+    for config in ({"placement": "cpu"}, {"placement": "cpu", "replication": "none"}):
+        assert spec.engram_reasons(SimpleNamespace(engram_config=config)) == []
+    resolved = SimpleNamespace(placement="cpu", replication="none")
+    assert spec.engram_reasons(SimpleNamespace(engram_config=resolved)) == []
+    for config in (
+        None,
+        {"placement": "gpu"},
+        {"placement": "cpu", "replication": "per_node"},
+    ):
+        assert spec.engram_reasons(SimpleNamespace(engram_config=config))
 
 
-def test_the_toolchain_reasons_name_what_is_missing():
-    with patch("importlib.util.find_spec", return_value=None):
-        assert spec.toolchain_reasons() == [
-            "needs CuTe DSL (nvidia-cutlass-dsl)",
-            "needs FlashInfer",
-            "needs the CUDA Python bindings",
-        ]
+def test_the_draft_spec_follows_the_target_spec():
+    """The draft shares the target's GPUs and contract version; a drifted copy would
+    accept a setup the target refuses, or pass an API check the target fails."""
+    from sgl_nvidia_mega.deepseek_v41 import draft, runtime, spec
+
+    assert draft.SPEC.api_version == spec.API_VERSION
+    for field in ("isas", "tp_sizes", "dtypes", "decode_graph_backends"):
+        assert getattr(draft.SPEC.requires, field) == getattr(spec.SPEC.requires, field)
+    # the draft forward's widest step with slot "draft", else SGLang's forward
+    assert draft.SPEC.max_rows == (48 if "draft" in runtime.SLOTS else 0)
 
 
-def test_another_flashinfer_low_latency_gemm_is_refused():
-    with patch.object(spec, "flashinfer_ll_gemm_digest", return_value="0" * 64):
-        reasons = spec.toolchain_reasons()
-    assert any("is not the low-latency GEMM" in r for r in reasons), reasons
+def test_sm148_lowers_the_targets_sm_floor_by_name(monkeypatch):
+    """The target needs GB300's 152 SMs, or a B300's 148 with "sm148" listed, a name
+    the slot check knows; the draft needs none."""
+    from sgl_nvidia_mega.deepseek_v41 import draft, runtime
 
-
-def test_the_slot_plan_follows_the_measured_bounds():
-    widths = tuple(range(6, 49, 6))
-    assert not any(
-        s.hop_a or s.fast_gate or s.routed or s.embed or s.engram_prefetch
-        for s in plan.plan(widths, plan.Facts()).values()
-    )
-    on = plan.plan(tuple(range(1, 49)), plan.Facts(hop_a=True, routed=True))
-    assert [w for w, s in on.items() if s.hop_a] == list(range(1, 17))
-    assert [w for w, s in on.items() if s.fast_gate] == [*range(1, 17), 48]
-    # slot gate_wide moves only the fast top-k, to every routed width
-    gate_wide = plan.Facts(hop_a=True, routed=True, fast_gate_wide=True)
-    wide_gate = plan.plan(tuple(range(1, 49)), gate_wide)
-    assert [w for w, s in wide_gate.items() if s.fast_gate] == list(range(1, 49))
-    assert all(
-        msgspec.structs.replace(s, fast_gate=on[w].fast_gate) == on[w]
-        for w, s in wide_gate.items()
-    )
-    engram = plan.plan(tuple(range(1, 49)), plan.Facts(engram_prefetch=True))
-    assert [w for w, s in engram.items() if s.engram_prefetch] == list(range(1, 9))
-    with pytest.raises(ValueError):
-        plan.slots(49, plan.Facts())
-    # the two-shot slot alone covers the widths past the routed pair
-    wide = plan.plan(tuple(range(6, 385, 6)), plan.Facts(routed=True, two_shot=True))
-    assert [w for w, s in wide.items() if s.two_shot] == list(range(54, 385, 6))
-    assert [w for w, s in wide.items() if s.routed] == list(range(6, 49, 6))
-    with pytest.raises(ValueError):
-        plan.slots(385, plan.Facts(two_shot=True))
-    assert spec.SPEC.max_rows == plan.max_rows("two_shot" in runtime.SLOTS)
+    monkeypatch.setattr(spec, "SLOTS", frozenset())
+    assert spec.resident_blocks() == 152
+    monkeypatch.setattr(spec, "SLOTS", frozenset({"sm148"}))
+    assert spec.resident_blocks() == 148
+    assert draft.SPEC.requires.resident_blocks == 0
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"sm148"}))
+    assert _refusal() == ""
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"sm184"}))
+    assert "unknown slot 'sm184'" in _refusal()

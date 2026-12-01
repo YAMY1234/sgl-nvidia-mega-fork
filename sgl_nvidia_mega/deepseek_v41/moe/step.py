@@ -5,8 +5,8 @@
 """The MoE step of a covered decode step, over SGLang's loaded ``DeepseekV2MoE`` block.
 
 The stock step issues what ``DeepseekV2MoE.forward`` issues for the covered
-configuration (CUDA, TP 4, no expert / attention / context parallelism, no EPLB, no
-fused shared experts), calling the block's own gate, top-k, routed experts and shared
+configuration (CUDA, TP4, or TP8 with MoE TP4 x EP2; no attention / context
+parallelism, no EPLB, no fused shared experts), calling the block's own gate, top-k, routed experts and shared
 expert: at CUDA graph capture the dual-stream order (routed on the main stream, shared
 expert on the alternate stream), otherwise the eager order. Its output is what the
 decoder layer hands the FFN post: the unmerged pieces (``MoEOutput``), or the deferred
@@ -18,6 +18,8 @@ from __future__ import annotations
 import logging
 
 import torch
+
+from sgl_nvidia_mega.deepseek_v41 import sglang_ops
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +65,7 @@ SGLANG_READS = {
         "moe_runner_config",
     ),
     "srt/layers/moe/utils.py": ("sum_post_experts_output",),
-    "srt/layers/layer_boundary/fusions/cutedsl.py": (
+    "srt/layers/layer_boundary/fusions/moe_finalize.py|srt/layers/layer_boundary/fusions/cutedsl.py": (
         "MoeDeferredFinalize",
         "from_flashinfer",
     ),
@@ -132,10 +134,34 @@ def step(layer: torch.nn.Module, m_in: torch.Tensor, st) -> object:
 _FAST_GATE_SERVED: set = set()
 
 
-def _log_fast_gate(rows: int) -> None:
-    if rows not in _FAST_GATE_SERVED:
-        _FAST_GATE_SERVED.add(rows)
-        logger.info("NVIDIA megakernel: fast gate top-k serves %d rows", rows)
+def _log_fast_gate(
+    rows: int, fused: bool = False, quant: bool = False, early: bool = False
+) -> None:
+    if (rows, fused, quant, early) not in _FAST_GATE_SERVED:
+        _FAST_GATE_SERVED.add((rows, fused, quant, early))
+        logger.info(
+            "NVIDIA megakernel: fast gate top-k serves %d rows%s%s%s",
+            rows,
+            " with the route record in one launch (gate_route)" if fused else "",
+            " and the routed input's MXFP8 quant (gate_route_quant)" if quant else "",
+            " behind a router GEMM that releases it early (gate_route_early)"
+            if early
+            else "",
+        )
+
+
+# engagement of slot shared_ll, as above
+_SHARED_LL_SERVED: set = set()
+
+
+def _log_shared_ll(rows: int) -> None:
+    if rows not in _SHARED_LL_SERVED:
+        _SHARED_LL_SERVED.add(rows)
+        logger.info(
+            "NVIDIA megakernel: shared expert gate_up on the low-latency GEMM "
+            "serves %d rows",
+            rows,
+        )
 
 
 def _route(mlp, x, input_ids_global, num_token_non_padded, use_vision_topk):
@@ -214,7 +240,8 @@ def _dual_stream(
     router and routed experts on the main stream, the routed MXFP8 input on its own
     stream, the shared expert on the alternate stream after the routed branch. With
     ``slot`` the routed experts run on the GEMM pair (a deferred finalize), and with
-    ``fast_gate`` its top-k takes SGLang's router logits."""
+    ``fast_gate`` its top-k takes SGLang's router logits; with ``slot.shared`` the
+    shared expert runs on the low-latency GEMM, from the same fork."""
     from sglang.srt.layers.moe.topk import BypassedTopKOutput, TopKOutputFormat
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         Mxfp4FlashinferTrtllmMoEMethod,
@@ -227,19 +254,43 @@ def _dual_stream(
     bypass = fwd.flashinfer_trtllm_bypass
     current = torch.cuda.current_stream()
     pre_quant_input = None if bypass else mlp._maybe_quant_moe_input_once(x)
+    # slot gate_route_quant: the top-k launch quantizes the routed input, no quant stream
+    quant_in_gate = (
+        fast_gate
+        and pre_quant_input is None
+        and slot.quant_in_gate(x, input_ids_global, use_vision_topk)
+    )
     mlp.alt_stream.wait_stream(current)
     quant_routed = (
         not bypass
         and pre_quant_input is None
+        and not quant_in_gate
         and mlp._should_quant_routed_input_mxfp8(x)
     )
     if quant_routed:
         mlp.routed_quant_stream.wait_stream(current)
     has_shared = x.shape[0] > 0 and mlp.num_fused_shared_experts == 0
+    # slot shared_ll: not with SGLang's fp8 quant-once input, which its shared expert
+    # would read (never on MXFP4 experts)
+    shared_ll = (
+        slot.shared
+        if slot is not None and has_shared and pre_quant_input is None
+        else None
+    )
 
+    early = None
     if fast_gate:
-        _log_fast_gate(x.shape[0])
-        router_logits = mlp.gate(x, None)
+        # slot gate_route_early: SGLang's router GEMM that releases the top-k early
+        early = slot.early_router(x, input_ids_global, use_vision_topk)
+        _log_fast_gate(
+            x.shape[0],
+            slot.gemm.serves_gate_route(
+                x.shape[0], input_ids_global if use_vision_topk else None
+            ),
+            quant_in_gate,
+            early is not None,
+        )
+        router_logits = early(x) if early is not None else mlp.gate(x, None)
         topk_output = slot.select(
             router_logits, input_ids_global, num_token_non_padded, use_vision_topk
         )
@@ -279,7 +330,13 @@ def _dual_stream(
         )
     )
     if slot is not None:
-        routed = slot.run(x, topk_output, routed_pre_quant)
+        routed = slot.run(
+            x,
+            topk_output,
+            routed_pre_quant,
+            quant_in_gate=quant_in_gate,
+            early=early is not None,
+        )
     elif deferred:
         routed = mlp.experts.forward_deferred_finalize(
             x, topk_output, pre_quant_input=routed_pre_quant
@@ -292,14 +349,19 @@ def _dual_stream(
         routed = mlp.experts(x, topk_output)
 
     with torch.cuda.stream(mlp.alt_stream):
-        shared = mlp._forward_shared_experts(x, None, pre_quant_input=pre_quant_input)
+        if shared_ll is not None:
+            _log_shared_ll(x.shape[0])
+            shared = shared_ll(x)
+        else:
+            shared = mlp._forward_shared_experts(
+                x, None, pre_quant_input=pre_quant_input
+            )
     current.wait_stream(mlp.alt_stream)
 
     if deferred and fwd.defer_moe_finalize:
-        from sglang.srt.layers.layer_boundary.fusions.cutedsl import MoeDeferredFinalize
         from sglang.srt.layers.moe.utils import sum_post_experts_output
 
-        return MoeDeferredFinalize.from_flashinfer(
+        return sglang_ops.moe_deferred_finalize_from_flashinfer(
             routed,
             gated_shared_output=shared,
             m=x.shape[0],

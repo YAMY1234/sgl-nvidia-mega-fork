@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from sgl_nvidia_mega.deepseek_v41.attention import chain, sched_ahead
+from sgl_nvidia_mega.deepseek_v41.attention import chain, indexer, sched_ahead
 from sgl_nvidia_mega.deepseek_v41.attention.step import AttentionStep, disable_reason
 
 logger = logging.getLogger(__name__)
@@ -29,9 +29,16 @@ SGLANG_READS = {
         "low_ratio_req_indices",
         "low_ratio_pos_i64",
     ),
-    "srt/megakernels/binding.py": ("ForwardView", "metadata"),
+    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+        "ForwardView",
+        "metadata",
+    ),
     "srt/models/deepseek_v4.py": (
+        "layers",
+        "start_layer",
+        "end_layer",
         "self_attn",
+        "compress_ratio",
         "maybe_use_decode_attn_tp",
         "_run_boundary_attention",
         "layer_id",
@@ -39,17 +46,58 @@ SGLANG_READS = {
 }
 
 
+def _q_cluster_default_takes(attn) -> bool:
+    """Slot attn_q_cluster on a default start (no slot list) only at attention TP8's
+    q_cluster.DEFAULT_MAX_HEADS local heads; listed, at every head count it takes."""
+    from sgl_nvidia_mega.deepseek_v41 import runtime
+    from sgl_nvidia_mega.deepseek_v41.sm103.attention import q_cluster
+
+    if not runtime.default_start() or attn.n_local_heads <= q_cluster.DEFAULT_MAX_HEADS:
+        return True
+    logger.info(
+        "NVIDIA megakernel: default slot attn_q_cluster left off: %d local heads (a "
+        "default start takes it up to %d)",
+        attn.n_local_heads,
+        q_cluster.DEFAULT_MAX_HEADS,
+    )
+    return False
+
+
 def build(model, ctx, group) -> dict[int, AttentionStep]:
     """Each covered layer's ``AttentionStep`` by layer id; the result is
     ``st.bound["attention"]``."""
-    from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
+    from sgl_nvidia_mega.deepseek_v41 import runtime
 
     m = model.model
+    # the requested slots less those a default start leaves off at this head count
+    SLOTS = runtime.slots_here(m.layers[m.start_layer].self_attn.n_local_heads)
     chain_on = "attn" in SLOTS
+    q_cluster_on = "attn_q_cluster" in SLOTS and _q_cluster_default_takes(
+        m.layers[m.start_layer].self_attn
+    )
     qkv_a_ll = chain_on and "attn_qkv_a" in SLOTS
     qkv_a_bf16 = qkv_a_ll and "attn_qkv_a_bf16" in SLOTS
     steps, skipped = {}, []
     kinds: Counter = Counter()
+    # slot attn_indexer: one plugin indexer for every layer it takes
+    step_indexer = (
+        indexer.StepIndexer(
+            model.config,
+            fused="attn_indexer_fused" in SLOTS,
+            logits_q6="attn_indexer_logits_q6" in SLOTS,
+        )
+        if chain_on and "attn_indexer" in SLOTS
+        else None
+    )
+    # slot attn_compressor_priority: one stream at the device's highest priority for
+    # every compressor layer's compressor (the low-ratio prepare)
+    compressor_stream = (
+        torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
+        if chain_on and "attn_compressor_priority" in SLOTS
+        else None
+    )
+    # slots attn_indexer_narrow / _fused: also the swap-AB widths' query ops
+    narrow_indexer = SLOTS & {"attn_indexer_narrow", "attn_indexer_fused"}
     for i in range(m.start_layer, m.end_layer):
         attn = m.layers[i].self_attn
         reason = disable_reason(attn)
@@ -63,9 +111,42 @@ def build(model, ctx, group) -> dict[int, AttentionStep]:
             qkv_a_bf16=qkv_a_bf16,
             index_q_mxfp8_in=chain_on and "index_q_mxfp8_in" in SLOTS,
             kv_before_wait="kv_before_wait" in SLOTS,
+            swapab_h8="swapab_h8" in SLOTS,
+            wo_a_g1="wo_a_g1" in SLOTS,
+            q_norm_gemm="attn_q_norm_gemm" in SLOTS,
+            index_q_first="attn_index_q_first" in SLOTS,
+            index_weights_bf16="attn_index_weights_bf16" in SLOTS,
+            cluster_merge="attn_cluster_merge" in SLOTS,
+            q_cluster=q_cluster_on,
+            wo_a_fp8="attn_wo_a_fp8" in SLOTS,
+            core_lean="attn_core_lean" in SLOTS,
         )
         if chain_on:
-            chain.precompile(attn, ctx.widths, qkv_a_ll=qkv_a_ll)
+            ops0 = step_.chain[0]
+            if compressor_stream is not None and attn.compressor is not None:
+                for ops_ in step_.chain:
+                    ops_.compressor_stream = compressor_stream
+            if (
+                step_indexer is not None
+                and ops0.wq_b_ll
+                and not indexer.reason(attn, model.config)
+            ):
+                ops0.indexer = step_indexer
+                if narrow_indexer:
+                    step_.chain[1].indexer = step_indexer
+            chain.precompile(
+                attn,
+                ctx.widths,
+                qkv_a_ll=qkv_a_ll,
+                wo_a_one_group="wo_a_g1" in SLOTS,
+                q_norm_gemm_on=ops0.q_norm_gemm and attn.indexer is None,
+                q_cluster_on=ops0.q_cluster,
+                wo_a_fp8_on=step_.wo_a_fp8_weight is not None,
+            )
+            if step_.core_lean:
+                from sgl_nvidia_mega.deepseek_v41.sm103.attention import core_lean
+
+                core_lean.precompile()
             kinds[_chain_kind(attn, step_)] += 1
     logger.info(
         "NVIDIA megakernel: attention step in %d layers (%s)%s",
@@ -86,12 +167,40 @@ def _chain_kind(attn, step_: AttentionStep) -> str:
         )
     if step_.chain[0].index_q_mxfp8_in:
         parts.append("indexer wq_b on the chain's q_lora quant 1-8")
+    if step_.chain[0].indexer is not None:
+        parts.append(
+            "indexer top-k in the plugin 1-64 (query on stream 1)"
+            + (", swap-AB widths too" if step_.chain[1].indexer is not None else "")
+            + (", fused consumers 1-8" if step_.chain[0].indexer.fused else "")
+        )
+    if step_.chain[0].indexer is not None and step_.chain[0].index_q_first:
+        parts.append("index query first on the main stream")
+    if step_.chain[0].indexer is not None and step_.chain[0].index_weights_bf16:
+        parts.append("BF16 index head weights beside the head weights")
+    if step_.chain[0].q_norm_gemm and attn.indexer is None:
+        parts.append("q_norm + quant inside wq_b's GEMM 1-8")
+    if step_.chain[0].compressor_stream is not None:
+        parts.append("compressor at high stream priority")
     parts.append("wq_b low-latency 1-48" if step_.chain[0].wq_b_ll else "wq_b SGLang's")
-    swapab = "swap-AB 1-24" if step_.swapab else "no swap-AB"
+    swapab = (
+        f"swap-AB 1-24 ({attn.n_local_heads} heads, V4 KV layout only)"
+        if step_.swapab
+        else "no swap-AB"
+    )
+    if step_.core_lean:
+        parts.append("muLLM's one-launch core 1-8 (v41_new KV layout only)")
     if step_.swapab and step_.kv_before_wait and step_.low_ratio:
         swapab += " (KV before the PDL wait)"
+        if step_.index_after_wait:
+            swapab += " (the sparse range after the wait)"
+    if step_.swapab and step_.cluster_merge:
+        swapab += " (cluster merge where it applies)"
     parts.append(swapab)
-    parts.append("fused wo_a 1-48" if attn.use_fused_wo_a else "wo_a SGLang's")
+    parts.append(
+        f"fused wo_a 1-48 ({attn.n_local_groups} groups)"
+        if step_.fused_wo_a
+        else "wo_a SGLang's"
+    )
     return ", ".join(parts)
 
 
@@ -105,9 +214,31 @@ def head(st) -> None:
     if "req_pos_once" in SLOTS:
         _req_pos_once(view.metadata, st.fb, rows)
     if "sched_ahead" in SLOTS:
-        swapab = any(a.swapab for a in st.bound["attention"].values())
-        first = sched_ahead.first_flashmla_rows(chain.SWAPAB_MAX_ROWS if swapab else 0)
-        st.flashmla_sched = sched_ahead.start(view, st.fb, rows, first)
+        st.flashmla_sched = sched_ahead.start(
+            view, st.fb, rows, lambda ratio: _runs_flashmla(st, view, rows, ratio)
+        )
+
+
+def _runs_flashmla(st, view, rows: int, ratio: int) -> bool:
+    """Whether ratio ``ratio``'s layers run FlashMLA at ``rows`` rows: neither the
+    chain's swap-AB nor SGLang's takes the ratio's first layer."""
+    m = st.model
+    attn = next(
+        (
+            m.layers[i].self_attn
+            for i in range(m.start_layer, m.end_layer)
+            if m.layers[i].self_attn.compress_ratio == ratio
+        ),
+        None,
+    )
+    if attn is None:
+        return False
+    step_ = st.bound["attention"].get(attn.layer_id)
+    if step_ is not None and step_.takes_swapab(rows, st.fb, view):
+        return False
+    if step_ is not None and step_.lean_caches(rows, st.fb, view) is not None:
+        return False
+    return not sched_ahead.sglang_takes_swapab(attn, view, rows)
 
 
 def _req_pos_once(meta, fb, rows: int) -> None:

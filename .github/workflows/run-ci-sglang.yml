@@ -1,0 +1,149 @@
+name: Run CI on SGLang
+
+# A maintainer adds the run-ci-sglang label to a PR here to run every model, or
+# run-ci-sglang:<model> labels (one per model in test/e2e/ci_models.yaml) to run
+# only those. This workflow then dispatches SGLang's pr-test-megakernel.yml,
+# which runs this PR's tests on SGLang's GPU runners, waits for that run and
+# reports its outcome as the "sglang-ci/megakernel" status on the PR's head
+# commit. For a branch in this repo, pushes and reopens while a label is on
+# dispatch again; a fork's new commits run only when a maintainer applies a
+# label again.
+
+on:
+  # pull_request_target so a fork PR can read the dispatch token. This workflow
+  # never checks out or executes the PR's code: it only passes its head commit on.
+  pull_request_target:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  statuses: write
+
+env:
+  SGLANG_REPO: sgl-project/sglang
+  SGLANG_WORKFLOW: pr-test-megakernel.yml
+  STATUS_CONTEXT: sglang-ci/megakernel
+
+jobs:
+  run:
+    # A fork's author can push or reopen without review, so for a fork only a
+    # maintainer applying the label dispatches.
+    if: >-
+      contains(join(github.event.pull_request.labels.*.name, ' '), 'run-ci-sglang') &&
+      (startsWith(github.event.label.name, 'run-ci-sglang') ||
+       (github.event.action != 'labeled' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    # On the job, not the workflow, so an event that skips the job does not
+    # cancel a run in progress
+    concurrency:
+      group: run-ci-sglang-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    # GitHub's limit for a hosted job; covers the GB300 queue and the run
+    timeout-minutes: 360
+    steps:
+      # The PR's metadata goes through env, never into the script text.
+      - name: Mark the commit queued
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Queued on SGLang CI" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+      # run-ci-sglang runs every model; otherwise each run-ci-sglang:<model>
+      # label adds its model. SGLang checks the names against ci_models.yaml.
+      - name: Pick the models
+        id: models
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          models=$(jq -r 'if index("run-ci-sglang") then empty
+            else .[] | select(startswith("run-ci-sglang:")) | ltrimstr("run-ci-sglang:") end' <<< "$LABELS" | xargs)
+          [[ "$models" =~ ^[a-z0-9_\ ]*$ ]] || { echo "Bad model label: $models"; exit 1; }
+          echo "Models: ${models:-all}"
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+
+      # The token only needs Actions write on SGLang; nothing else uses it.
+      - name: Dispatch the megakernel tests on SGLang
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT_FOR_MEGAKERNEL_CI }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MODELS: ${{ steps.models.outputs.models }}
+        run: |
+          # Only pass models when narrowed, so "every model" needs no models input
+          extra=()
+          [ -n "$MODELS" ] && extra=(-f "models=$MODELS")
+          gh workflow run "$SGLANG_WORKFLOW" -R "$SGLANG_REPO" --ref main \
+            -f mega_repo="$HEAD_REPO" -f mega_sha="$HEAD_SHA" -f mega_pr="$PR_NUMBER" \
+            -f dispatch_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "${extra[@]}"
+
+      # SGLang's runs are public, so finding and watching one needs no token
+      # beyond this repo's own.
+      - name: Find the SGLang run
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="(${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT})"
+          for _ in $(seq 30); do
+            id=$(gh run list -R "$SGLANG_REPO" --workflow "$SGLANG_WORKFLOW" \
+              --event workflow_dispatch --limit 50 --json databaseId,displayTitle \
+              --jq "map(select(.displayTitle | endswith(\"$tag\"))) | .[0].databaseId // empty")
+            if [ -n "$id" ]; then
+              echo "id=$id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "No SGLang run found for $tag"
+          exit 1
+
+      - name: Mark the commit running
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ steps.find.outputs.id }}
+          MODELS: ${{ steps.models.outputs.models }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="Running on SGLang CI: ${MODELS:-all models}" \
+            -f target_url="${GITHUB_SERVER_URL}/${SGLANG_REPO}/actions/runs/${RUN_ID}"
+
+      - name: Wait for the SGLang run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.find.outputs.id }}
+        run: |
+          gh run watch "$RUN_ID" -R "$SGLANG_REPO" --interval 60 > /dev/null
+          gh run view "$RUN_ID" -R "$SGLANG_REPO" --json conclusion --jq .conclusion
+
+      # Also runs when an earlier step failed, so the status never stays pending.
+      - name: Report the outcome
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ steps.find.outputs.id }}
+        run: |
+          conclusion=""
+          if [ -n "$RUN_ID" ]; then
+            conclusion=$(gh run view "$RUN_ID" -R "$SGLANG_REPO" --json conclusion --jq .conclusion || true)
+            target="${GITHUB_SERVER_URL}/${SGLANG_REPO}/actions/runs/${RUN_ID}"
+          else
+            target="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi
+          case "$conclusion" in
+            success)   state=success; description="Megakernel tests passed on SGLang CI" ;;
+            failure)   state=failure; description="Megakernel tests failed on SGLang CI" ;;
+            cancelled) state=error;   description="SGLang run cancelled, possibly by a newer push" ;;
+            "")        state=error;   description="Stopped before an SGLang run finished" ;;
+            *)         state=error;   description="SGLang run ended: $conclusion" ;;
+          esac
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$description" -f target_url="$target"

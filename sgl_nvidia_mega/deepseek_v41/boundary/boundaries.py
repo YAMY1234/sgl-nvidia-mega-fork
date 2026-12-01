@@ -33,6 +33,8 @@ from typing import Optional
 import msgspec
 import torch
 
+from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
+
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads, by file under the sglang package;
@@ -52,6 +54,7 @@ SGLANG_READS = {
         "is_deferred_finalize",
         "norm",
         "norm_fusable",
+        "can_fuse_post",
         "accepts_mxfp8",
         "fork_stats_stream",
         "combine",
@@ -77,12 +80,14 @@ SGLANG_READS = {
         "engram",
         "_can_fuse_attn_mhc",
         "_can_fuse_ffn_mhc",
+        "self_attn",
         # the module alias SGLang's DSV4 model imports too
         "mhc",
     ),
     "srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py": ("can_fuse_all_reduce",),
     "srt/models/deepseek_v2.py": (
         "tp_size",
+        "_shared_expert_tp1",
         "MoEOutput",
         "routed",
         "shared",
@@ -95,7 +100,14 @@ SGLANG_READS = {
         "expert_weights",
         "top_k",
     ),
-    "srt/runtime_context.py": ("get_parallel", '"attn_tp_group"'),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        '"attn_tp_group"',
+        '"tp_size"',
+        '"moe_ep_size"',
+    ),
+    "srt/layers/moe/__init__.py": ("get_moe_a2a_backend",),
+    "srt/layers/moe/utils.py": ("should_skip_post_experts_all_reduce",),
 }
 
 
@@ -116,6 +128,8 @@ class BoundaryState(msgspec.Struct):
     open: Optional[Open] = None
     # slot aux_mean_stats: the capture means issued on a stats stream, joined in final
     aux_done: list = []
+    # slot hop_final_collapse: the head's collapse, written by the last layer's hop B
+    final_collapse: Optional[torch.Tensor] = None
 
 
 class Boundaries:
@@ -134,6 +148,8 @@ class Boundaries:
         hop_b: bool = False,
         mhc_fusions: Optional[bool] = None,
         prenorm: bool = False,
+        final_collapse: bool = False,
+        draft_hop=None,
     ):
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
@@ -152,10 +168,18 @@ class Boundaries:
         self.two_shot = two_shot  # sm103.two_shot_mhc.TwoShotMHC, or None
         self.two_shot_reason = two_shot_reason
         self.hop_b = hop_b and hop_a is not None  # the MoE post on hop A's mailbox
+        # slot draft_hop: both posts of the draft's stages on the draft's own mailbox
+        self.draft_hop = draft_hop  # draft_hop.DraftHop, or None
+        # slot hop_final_collapse: the last layer's hop B also writes the head's collapse
+        self.final_collapse = final_collapse and self.hop_b
         self._served: set = set()
         self._attn_mxfp8 = {}
         self._ffn_next = {}  # the attention post's next: the FFN norm
         self._attn_next = {}  # the next layer's attention boundary (None: closed)
+        self._next_layer = {}  # layer id -> the next layer's id
+        # layers whose attention reads row-tile MXFP8 rows past 8 rows (wqkv_a on the
+        # wide low-latency GEMM): set by the runtime from the built attention steps
+        self.row_tile_layers: frozenset = frozenset()
         ids = [layer.layer_id for layer in layers]
         for layer in layers:
             self._attn_mxfp8[layer.layer_id] = (
@@ -172,7 +196,9 @@ class Boundaries:
             )
         for prev, layer in zip(ids, layers[1:]):
             self._attn_next[prev] = self._attention_boundary(layer)
+            self._next_layer[prev] = layer.layer_id
         self._attn_next[ids[-1]] = None
+        self._last_layer = ids[-1]
 
     def _fuses(self, layer) -> bool:
         if self._mhc_fusions is None:
@@ -194,15 +220,30 @@ class Boundaries:
         """The state before layer 0: the embedding broadcast to the hc streams."""
         return BoundaryState(self._mhc.HcState(streams))
 
-    def pre(self, layer, kind: str, st: BoundaryState, forward_batch, aux=None):
+    def pre(
+        self,
+        layer,
+        kind: str,
+        st: BoundaryState,
+        forward_batch,
+        aux=None,
+        need_input: bool = True,
+    ):
         """The sublayer's input: (rows, MXFP8 rows or None). With ``aux`` (a DSpark
-        capture layer), also appends the streams' mean, on the stats stream."""
+        capture layer), also appends the streams' mean, on the stats stream. Without
+        ``need_input`` (slot draft_stage0_table: the first stage's attention reads its
+        rows from the token table), opens the sublayer without building its input, which
+        only the first sublayer of fresh streams may skip: (None, None)."""
         mhc = self._mhc
         attention = _attention(kind)
         if st.open is not None:
             raise RuntimeError("a sublayer is still open: its post did not run")
         state = st.hc
         streams = state.residual
+        if not need_input and not (
+            attention and state.pre is None and state.input is None
+        ):
+            raise RuntimeError("only a fresh stream's attention may skip its input")
         stream = (
             layer.hc_stats_stream
             if mhc.use_stats_stream(layer.hc_cfg, forward_batch, streams)
@@ -213,11 +254,18 @@ class Boundaries:
             aux.append(self._aux_mean(streams, stream, st))
         quantized = [] if attention and self._attn_mxfp8[layer.layer_id] else None
         hc = layer.attn_hc if attention else layer.ffn_hc
-        x = mhc.combine(hc, state, quantized)
+        x = mhc.combine(hc, state, quantized) if need_input else None
         stats = state.stats
         state.release()
         st.open = Open(streams, stats, stream)
         return x, (quantized[0] if quantized else None)
+
+    def stage_input(self, layer, streams: torch.Tensor):
+        """The attention input ``pre`` builds for ``layer`` from fresh ``streams``
+        [rows, hc, dim] (no carried pre-mix): the same combine call, without opening the
+        sublayer (slot draft_stage0_table's fill and check)."""
+        quantized = [] if self._attn_mxfp8[layer.layer_id] else None
+        return self._mhc.combine(layer.attn_hc, self._mhc.HcState(streams), quantized)
 
     def post(self, layer, kind: str, partial, st: BoundaryState) -> None:
         """Reduce the open sublayer's TP-partial output into the streams.
@@ -241,12 +289,16 @@ class Boundaries:
             if self._two_shot_fits(partial.shape[0], layer, kind):
                 st.hc = self._two_shot_attn(layer, partial, opened)
                 return
+            if self._draft_hop_fits(partial.shape[0], layer, kind):
+                st.hc = self._collect_hop_a(layer, partial, opened, self.draft_hop)
+                return
             if self.defers_sum(layer, kind, partial.shape[0]):
                 out = mhc.AttnOutput(partial)
             else:
                 # past the push plane SGLang's transport sums before a plain post
                 from sglang.srt.runtime_context import get_parallel
 
+                self._log_unfused(layer, kind, partial.shape[0])
                 out = get_parallel().attn_tp_group.all_reduce(partial)
             st.hc = mhc.run_attn_post(
                 layer.attn_hc,
@@ -271,8 +323,13 @@ class Boundaries:
                 st.hc = self._two_shot_moe(layer, partial, opened, nxt)
                 return
             if self._hop_b_takes(rows, partial):
-                st.hc = self._hop_b_moe(layer, partial, opened, nxt)
+                st.hc = self._hop_b_moe(layer, partial, opened, nxt, st, self.hop_a)
                 return
+            if self._draft_hop_fits(rows, layer, kind) and _finalize_takes(partial):
+                st.hc = self._hop_b_moe(layer, partial, opened, nxt, st, self.draft_hop)
+                return
+        if not self._sglang_fuses_moe(partial, layer):
+            self._log_unfused(layer, kind, opened.streams.shape[0])
         st.hc = mhc.run_moe_post(
             layer.ffn_hc,
             partial,
@@ -305,14 +362,19 @@ class Boundaries:
             torch.cuda.current_stream().wait_stream(opened.stats_stream)
         return coefficients
 
-    def _collect_hop_a(self, layer, partial, opened):
+    def _collect_hop_a(self, layer, partial, opened, hop=None):
         """``run_attn_post`` with the Lamport collect in place of SGLang's fused
-        collective: the same triplet on the stats stream and the same FFN norm."""
+        collective: the same triplet on the stats stream and the same FFN norm. ``hop``:
+        hop A (the rows wo_b published), or the draft's (which publishes them first)."""
         mhc = self._mhc
-        self._log_served("hop A attention post", partial.shape[0])
+        hop = self.hop_a if hop is None else hop
+        self._log_served(
+            "hop A attention post" if hop is self.hop_a else "draft hop attention post",
+            partial.shape[0],
+        )
         pre, post_mix, comb = self._triplet(layer.attn_hc, opened)
         norm = self._ffn_next[layer.layer_id].norm
-        updated, normed = self.hop_a.collect(
+        updated, normed = hop.collect(
             partial,
             opened.streams,
             post_mix,
@@ -333,7 +395,43 @@ class Boundaries:
 
         return _fusable(layer, kind, self._fuses(layer)) and (
             self._two_shot_fits(rows, layer, kind)
+            or self._draft_hop_fits(rows, layer, kind)
             or can_fuse_all_reduce(rows, layer.hc_cfg.hidden)
+        )
+
+    def _draft_hop_fits(self, rows: int, layer, kind: str) -> bool:
+        return (
+            self.draft_hop is not None
+            and 1 <= rows <= self.draft_hop.capacity
+            and _fusable(layer, kind, self._fuses(layer))
+        )
+
+    def _sglang_fuses_moe(self, out, layer) -> bool:
+        """Whether ``run_moe_post`` takes SGLang's fused collective for ``out``."""
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            can_fuse_all_reduce,
+        )
+        from sglang.srt.models.deepseek_v2 import MoEOutput
+
+        return (
+            isinstance(out, MoEOutput)
+            and self._mhc.is_deferred_finalize(out.routed)
+            and can_fuse_all_reduce(
+                out.routed.expert_weights.shape[0], layer.hc_cfg.hidden
+            )
+        )
+
+    def _log_unfused(self, layer, kind: str, rows: int) -> None:
+        """A post asked to fuse (slot draft_post, or the target's) that runs SGLang's
+        unfused all-reduce + mHC post: once per (sublayer, width) on every rank."""
+        if not self._fuses(layer) or ("unfused " + kind, rows) in self._served:
+            return
+        self._served.add(("unfused " + kind, rows))
+        logger.warning(
+            "NVIDIA megakernel: the %s post at %d rows runs SGLang's unfused all-reduce "
+            "+ mHC post (no fused post or hop serves it)",
+            "attention" if _attention(kind) else "MoE",
+            rows,
         )
 
     def _two_shot_fits(self, rows: int, layer, kind: str) -> bool:
@@ -353,7 +451,8 @@ class Boundaries:
         )
         return (
             f"hop A {hop_a} ({self.hop_a_reason or 'built'}); "
-            f"hop B {'on' if self.hop_b else 'off'}; "
+            f"hop B {f'at {list(self.hop_a.hop_b_rows)} rows' if self.hop_b else 'off'}"
+            f"{' (row-tile scales past 8 rows)' if self.row_tile_layers else ''}; "
             f"two-shot {two_shot} ({self.two_shot_reason or 'built'}); "
             f"mHC prenorm {self._prenorm_summary()}"
         )
@@ -419,8 +518,13 @@ class Boundaries:
         )
 
         # past SGLang's fused collective its FFN combine norms the streams itself;
-        # the streams match, the in-kernel norm can differ from it by an ULP
-        if not can_fuse_all_reduce(partial.shape[0], layer.hc_cfg.hidden):
+        # the streams match, the in-kernel norm can differ from it by an ULP. At TP8
+        # with EP2 SGLang has no fused collective at all (its combine always norms),
+        # so the kernel's norm stands in for that launch, as hop A's does
+        if not (
+            can_fuse_all_reduce(partial.shape[0], layer.hc_cfg.hidden)
+            or _tp8_ep2_fusable(layer, "attn")
+        ):
             return mhc.HcState(updated, pre)
         return mhc.HcState(updated, pre, mhc.HcNormed(normed))
 
@@ -448,35 +552,72 @@ class Boundaries:
         # the Lamport finalize adds a TP-partial shared expert before the sum
         return (
             self.hop_b
-            and rows in self.hop_a.rows
+            and rows in self.hop_a.hop_b_rows
             and out.shared is not None
             and not out.shared_is_replicated
         )
 
-    def _hop_b_moe(self, layer, out, opened, nxt):
-        """Hop B: the Lamport MoE finalize; the next input as SGLang's post builds
-        it at these widths: MXFP8 for an MXFP8 receiver whose norm folds, else the
-        streams only."""
+    def _hop_b_moe(self, layer, out, opened, nxt, st, hop):
+        """Hop B: the Lamport MoE finalize on ``hop`` (hop A's mailbox, or the
+        draft's); the next input as SGLang's post builds it at these widths: MXFP8 for
+        an MXFP8 receiver whose norm folds, else the streams only."""
         from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import mxfp8_scale_bytes
 
-        self._log_served("hop B MoE post", out.routed.expert_weights.shape[0])
+        self._log_served(
+            "hop B MoE post" if hop is self.hop_a else "draft hop MoE post",
+            out.routed.expert_weights.shape[0],
+        )
         mhc = self._mhc
         pre, post_mix, comb = self._triplet(layer.ffn_hc, opened)
         r = out.routed
         rows = r.expert_weights.shape[0]
         args = (r.gemm2_out, r.expert_weights, r.expanded_idx_to_permuted_idx)
         args += (out.shared, opened.streams, post_mix, comb)
+        if (
+            nxt is None
+            and (
+                (hop is self.hop_a and self.final_collapse)
+                or (hop is self.draft_hop and hop.final_collapse)
+            )
+            and layer.layer_id == self._last_layer
+        ):
+            self._log_served(
+                "hop B final collapse"
+                if hop is self.hop_a
+                else "draft hop final collapse",
+                rows,
+            )
+            updated, st.final_collapse = hop.finalize(
+                *args, pre, None, 0.0, rows=rows, collapse=True
+            )
+            return mhc.HcState(updated, pre)
         if not (nxt is not None and _quantizes(nxt, rows)):
-            updated, _ = self.hop_a.finalize(*args, None, None, 0.0)
+            updated, _ = hop.finalize(*args, None, None, 0.0, rows=rows)
             return mhc.HcState(updated, pre)
         hidden = opened.streams.shape[-1]
+        row_tiles = self._row_tiles(layer.layer_id, rows)
+        scale_bytes = mxfp8_ll.scale_bytes if row_tiles else mxfp8_scale_bytes
         q, sf = _mxfp8_buffers(
-            r.expert_weights, opened.streams, lambda m: mxfp8_scale_bytes(m, hidden)
+            r.expert_weights, opened.streams, lambda m: scale_bytes(m, hidden)
         )
-        updated, normed = self.hop_a.finalize(
-            *args, pre, nxt.norm.weight, nxt.norm.variance_epsilon, mxfp8_out=(q, sf)
+        out = mxfp8_ll.RowTileMxfp8(q, sf) if row_tiles else (q, sf)
+        updated, normed = hop.finalize(
+            *args,
+            pre,
+            nxt.norm.weight,
+            nxt.norm.variance_epsilon,
+            rows=rows,
+            mxfp8_out=out,
         )
-        return mhc.HcState(updated, pre, _quantized(normed, q, sf))
+        return mhc.HcState(updated, pre, _quantized(normed, q, sf, row_tiles))
+
+    def _row_tiles(self, layer_id: int, rows: int) -> bool:
+        """Whether hop B writes the next input's scales per 8-row tile: past 8 rows, when
+        the next layer's chain reads them (wqkv_a on the wide low-latency GEMM)."""
+        return (
+            rows > mxfp8_ll.MAX_ROWS
+            and self._next_layer.get(layer_id) in self.row_tile_layers
+        )
 
     @staticmethod
     def residual(st: BoundaryState) -> torch.Tensor:
@@ -493,14 +634,61 @@ SGLANG_QUANT_MAX_ROWS = 128
 MIN_TWO_SHOT_ROWS = 49
 
 
+def _finalize_takes(out) -> bool:
+    """The Lamport finalize takes ``out``: FP32 weights, int32 routes, and a
+    TP-partial shared expert it adds before the sum."""
+    r = out.routed
+    return (
+        out.shared is not None
+        and not out.shared_is_replicated
+        and r.expert_weights.dtype == torch.float32
+        and r.expanded_idx_to_permuted_idx.dtype == torch.int32
+    )
+
+
 def _quantizes(nxt, rows: int) -> bool:
     return nxt.accepts_mxfp8 and nxt.norm_fusable and rows <= SGLANG_QUANT_MAX_ROWS
 
 
 def _fusable(layer, kind: str, fuses: bool) -> bool:
-    """The static half of SGLang's fusion gate (load-time facts of the layer)."""
+    """The static half of SGLang's fusion gate (load-time facts of the layer); at TP8
+    (MoE TP4 x EP2), where SGLang has no fused all-reduce + mHC kernels, the same
+    gate without its world-size check, so the plugin's own hops serve the posts."""
     fusable = layer._can_fuse_attn_mhc if _attention(kind) else layer._can_fuse_ffn_mhc
-    return fuses and layer.boundary_pre_from_prev and fusable
+    return (
+        fuses
+        and layer.boundary_pre_from_prev
+        and (fusable or _tp8_ep2_fusable(layer, kind))
+    )
+
+
+def _tp8_ep2_fusable(layer, kind: str) -> bool:
+    """SGLang's ``_can_fuse_attn_mhc`` / ``_can_fuse_ffn_mhc`` at TP8 with EP2, less
+    ``fused_mhc_tp_ok`` (TP2 / TP4 only): the EP and MoE-TP sums merge into one TP
+    all-reduce (moe_dp_size 1), which the hops run over the 8 ranks."""
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.layers.moe.utils import should_skip_post_experts_all_reduce
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if (parallel.tp_size, parallel.moe_ep_size) != (8, 2):
+        return False
+    if _attention(kind):
+        boundary = mhc.make_boundary(
+            layer.post_attention_layernorm, accepts_mxfp8=False, hc=layer.ffn_hc
+        )
+        return (
+            parallel.tp_size == layer.self_attn.attn_tp_size
+            and boundary.norm_fusable
+            and mhc.can_fuse_post(layer.hc_cfg)
+        )
+    return (
+        get_moe_a2a_backend().is_none()
+        and not layer.mlp._shared_expert_tp1
+        and not should_skip_post_experts_all_reduce(is_tp_path=True)
+        and mhc.can_fuse_post(layer.hc_cfg)
+    )
 
 
 def _mxfp8_buffers(weights, streams, scale_bytes):
@@ -511,11 +699,12 @@ def _mxfp8_buffers(weights, streams, scale_bytes):
     return q, sf
 
 
-def _quantized(normed, q, sf):
+def _quantized(normed, q, sf, row_tiles: bool = False):
     from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
     from sglang.srt.models import deepseek_v4_mhc as mhc
 
-    return mhc.HcQuantized(normed, Mxfp8SwizzledInput(q, sf))
+    rows = mxfp8_ll.RowTileMxfp8(q, sf) if row_tiles else Mxfp8SwizzledInput(q, sf)
+    return mhc.HcQuantized(normed, rows)
 
 
 def _attention(kind: str) -> bool:

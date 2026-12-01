@@ -31,10 +31,14 @@ import logging
 import os
 
 import torch
-from sglang.srt.megakernels.spec import Step
+
+try:
+    from sglang.kernels.plugin_kernels.nvidia.spec import Step
+except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+    from sglang.srt.megakernels.spec import Step
 
 from sgl_nvidia_mega.deepseek_v41 import attention, boundary, engram, logits, moe
-from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, embedding
+from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS, bench, embedding, prologue
 from sgl_nvidia_mega.deepseek_v41.runtime.state import StepState
 
 logger = logging.getLogger(__name__)
@@ -42,7 +46,7 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, and the BuiltMegakernel members SGLang reads
-    "srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
         "Step",
         "mode",
         "rows",
@@ -95,6 +99,7 @@ PACKAGES = {
     "attention": attention,
     "moe": moe,
     "engram": engram,
+    "logits": logits,
 }
 
 
@@ -102,8 +107,13 @@ class MegakernelDecode:
     """One rank's covered steps: the model, each width's slots and each package's
     build result."""
 
-    # the target offers no draft sampler (BuiltMegakernel)
+    # the target offers no speculative entries or graph variants (BuiltMegakernel)
     draft_sampler = None
+    draft_loop = None
+    draft_extend = None
+    begin_draft_round = None
+    graph_variants = None
+    speculative_runtime_hooks = None
 
     def __init__(
         self,
@@ -175,10 +185,12 @@ class MegakernelDecode:
             view=step.view,
             binding=self.binding,
         )
-        with get_attn_tp_context().maybe_input_scattered(forward_batch):
-            hidden, pre_hc_head = self._model_forward(st, input_embeds)
-        aux = st.aux if lm.capture_aux_hidden_states else None
-        return logits.logits(st, hidden, pre_hc_head, aux)
+        # benchmark only (runtime/bench.py): the step's stamps, when requested
+        with bench.forward("verify", positions):
+            with get_attn_tp_context().maybe_input_scattered(forward_batch):
+                hidden, pre_hc_head = self._model_forward(st, input_embeds)
+            aux = st.aux if lm.capture_aux_hidden_states else None
+            return logits.logits(st, hidden, pre_hc_head, aux)
 
     def _model_forward(self, st, input_embeds):
         """``DeepseekV4Model.forward``: the embedding, the layers, the head."""
@@ -186,17 +198,26 @@ class MegakernelDecode:
 
         m = st.model
         try:
+            if st.slots.prologue_fork:
+                # the hashes (and the Engram prefetch) read only the step's inputs
+                engram.fork(st)
             attention.head(st)
-            x = embedding.embed(st) if input_embeds is None else input_embeds
-            x = hc_broadcast(x, m.hc_mult)
+            if st.slots.prologue_fork:
+                x = prologue.streams(st, input_embeds)
+            else:
+                x = embedding.embed(st) if input_embeds is None else input_embeds
+                x = hc_broadcast(x, m.hc_mult)
             st.aux = [] if m.dspark_layers_to_capture is not None else None
             # the compressor caches each step's rotary tables on the batch
             for attr in ("freqs_cis_c4", "freqs_cis_c128"):
                 if hasattr(st.fb, attr):
                     delattr(st.fb, attr)
             residual, pre = self._layers(st, x)
+            collapsed = boundary.final_collapse(st)
         finally:
             boundary.clear(st)
+        if collapsed is not None:
+            return boundary.head(st, residual, collapsed)
         return logits.head(st, residual, pre)
 
     def _layers(self, st, x):

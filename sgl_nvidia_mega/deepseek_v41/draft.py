@@ -11,20 +11,29 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from sglang.srt.megakernels.spec import (
-    Feature,
-    MegakernelSpec,
-    Numerics,
-    NumericsKind,
-    Requirements,
-)
+try:
+    from sglang.kernels.plugin_kernels.nvidia.spec import (
+        Feature,
+        MegakernelSpec,
+        Numerics,
+        NumericsKind,
+        Requirements,
+    )
+except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+    from sglang.srt.megakernels.spec import (
+        Feature,
+        MegakernelSpec,
+        Numerics,
+        NumericsKind,
+        Requirements,
+    )
 
 from sgl_nvidia_mega.deepseek_v41 import spec as target
 
 # The SGLang names this module reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
         "Feature",
         "MegakernelSpec",
         "Numerics",
@@ -42,6 +51,9 @@ NUMERICS = Numerics(
         "draft_markov.step_logits.rel": 2**-7,
         # the draft's base logits on the low-M kernel: the K summation order differs
         "draft_lm_head.logits.rel": 2**-7,
+        # slot draft_lm_head_mxfp8 (measurement only): the MXFP8 stream against the BF16
+        # head; the weight's quantization (test_deepseek_v41_lm_head_mxfp8.py)
+        "draft_lm_head_mxfp8.logits.rel": 4e-2,
     },
 )
 
@@ -50,14 +62,27 @@ class DraftProposal:
     """The draft spec's built object: SGLang's forward on every step, and the proposal."""
 
     widths: tuple[int, ...] = ()
+    draft_loop = None
+    draft_extend = None
+    begin_draft_round = None
+    graph_variants = None
+    speculative_runtime_hooks = None
 
     def __init__(self, lm, *, deadline_s: float, slots: frozenset[str]):
         self.lm, self.deadline_s = lm, deadline_s
         self.low_m = "draft_lm_head" in slots
+        self.mxfp8 = self.low_m and "draft_lm_head_mxfp8" in slots
         # SGLang's proposal runs when the markov slot is off
         self.draft_sampler: Optional[Callable] = (
             self._draft_sampler if "markov" in slots else None
         )
+        # each requested draft slot, built or declined (DraftDecode adds its forward's)
+        self.slot_states = {}
+        if "draft" not in slots:
+            from sgl_nvidia_mega.deepseek_v41 import draft_slots
+
+            self.slot_states = draft_slots.states(self, slots)
+            draft_slots.warn_declined(self.slot_states)
 
     def _draft_sampler(self, **buffers) -> Callable[[int], Optional[Callable]]:
         from sgl_nvidia_mega.deepseek_v41 import sampler
@@ -71,10 +96,18 @@ class DraftProposal:
         return steps.get
 
     def summary(self) -> str:
+        from sgl_nvidia_mega.deepseek_v41 import draft_slots
+
+        slots = f"; draft slots: {draft_slots.summary(self.slot_states)}"
         if self.draft_sampler is None:
-            return "DSpark draft: SGLang's proposal (markov slot off)"
+            return "DSpark draft: SGLang's proposal (markov slot off)" + slots
         lm_head = "low-M" if self.low_m else "SGLang's"
-        return f"DSpark draft proposal: Markov chain in one kernel, LM head {lm_head}"
+        if self.mxfp8:
+            lm_head += " (MXFP8 stream at 1-8 rows, measurement only)"
+        return (
+            f"DSpark draft proposal: Markov chain in one kernel, LM head {lm_head}"
+            + slots
+        )
 
     def plan(self, input_ids, forward_batch, *args, **kwargs):
         return None

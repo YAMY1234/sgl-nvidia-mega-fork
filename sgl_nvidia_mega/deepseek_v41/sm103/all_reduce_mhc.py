@@ -32,7 +32,9 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_compact_tensor
+from cutlass.cutlass_dsl import T, dsl_user_op
 from flashinfer.cute_dsl.fp4_common import get_ptr_as_int64, st_global_u64
 from flashinfer.quantization.quantization_cute_dsl_utils import (
     INV_FLOAT8_E4M3_MAX,
@@ -78,6 +80,7 @@ from sgl_nvidia_mega.common.sync import (
     to_cute,
     to_cute_dynamic,
 )
+from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
 
 LAMPORT_GENERATIONS = 3
 
@@ -108,6 +111,93 @@ FRAGMENTS_PER_MXFP8_BLOCK = MXFP8_BLOCK // VEC_BF16
 # The swizzled scale layout tiles 128 rows by 4 scale columns.
 SCALE_TILE_ROWS = 128
 SCALE_TILE_COLS = 4
+# The row-tile layout (mxfp8_ll, past 8 rows): every 8-row tile owns a 128-row atom
+ROW_TILE_ROWS = 8
+
+
+def _asm(result, operands, text, constraints, *, loc, ip):
+    return llvm.inline_asm(
+        result,
+        operands,
+        text,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_async_peer_f32(
+    slot: cute.Pointer,
+    value: Float32,
+    barrier: cute.Pointer,
+    peer: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """``value`` into ``slot`` of cluster CTA ``peer``, completing 4 bytes on that
+    CTA's ``barrier`` (both given as this CTA's own shared addresses)."""
+    _asm(
+        None,
+        [
+            slot.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            value.ir_value(loc=loc, ip=ip),
+            barrier.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            peer.ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b32 dst, bar; mapa.shared::cluster.u32 dst, $0, $3; "
+        "mapa.shared::cluster.u32 bar, $2, $3; "
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [dst], $1, [bar]; }",
+        "r,f,r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mbarrier_try_wait_cluster(barrier: cute.Pointer, *, loc=None, ip=None) -> Int32:
+    """1 once phase 0 of ``barrier`` completed (acquire at cluster scope), else 0."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [barrier.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 "
+            "p, [$1], 0; selp.u32 $0, 1, 0, p; }",
+            "=r,r,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fma_f32(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [x.ir_value(loc=loc, ip=ip) for x in (a, b, c)],
+            "fma.rn.f32 $0, $1, $2, $3;",
+            "=f,f,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _sf_index_row_tiles(
+    row: Int32, col: Int32, scale_cols: cutlass.Constexpr[int]
+) -> Int32:
+    """Byte offset of row ``row``'s scale column ``col`` in the row-tile layout: rows at
+    the top of their tile's atom, as FlashInfer's 128x4 swizzle places rows 0-7."""
+    atom = (row // ROW_TILE_ROWS) * (
+        scale_cols // SCALE_TILE_COLS
+    ) + col // SCALE_TILE_COLS
+    return atom * 512 + (row % ROW_TILE_ROWS) * 16 + col % SCALE_TILE_COLS
 
 
 @cute.jit
@@ -326,6 +416,7 @@ class _QuadFinalizePublishDeviceKernel:
         prefetch_group: int,
         fp32_weights: bool = False,
         round_routed: bool = False,
+        trigger_after_wait: bool = False,
     ) -> None:
         if hidden <= 0 or hidden % QUAD_BF16:
             raise ValueError("hidden must be a positive multiple of 4")
@@ -345,6 +436,9 @@ class _QuadFinalizePublishDeviceKernel:
         self.prefetch_groups = (top_k + prefetch_group - 1) // prefetch_group
         self.fp32_weights = fp32_weights
         self.round_routed = round_routed
+        # the consumer's prologue overlaps this kernel; its griddepcontrol.wait
+        # still waits for this whole grid, so what it reads is unchanged
+        self.trigger_after_wait = trigger_after_wait
 
     def smem_size_in_bytes(self) -> int:
         return self.top_k * 8
@@ -398,6 +492,8 @@ class _QuadFinalizePublishDeviceKernel:
         if cutlass.const_expr(self.enable_pdl):
             # the routing metadata comes from the kernels this one depends on
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.trigger_after_wait):
+                cute.arch.griddepcontrol_launch_dependents()
         metadata_index = Int32(tidx)
         while metadata_index < Int32(self.top_k):
             element = Int64(token) * self.top_k + Int64(metadata_index)
@@ -562,7 +658,7 @@ class _QuadFinalizePublishDeviceKernel:
                 stage,
             )
         cute.arch.barrier()
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.enable_pdl and not self.trigger_after_wait):
             cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -595,6 +691,9 @@ class _LamportMHCDeviceKernel:
         residual_only: bool = False,
         deadline_ns: int = 0,
         early_trigger: bool | str = False,
+        row_tile_scales: bool = False,
+        mbarrier_exchange: bool = False,
+        collapse_only: bool = False,
     ) -> None:
         if rank_lanes not in (1, 2, 4, 8):
             raise ValueError("rank_lanes must be 1, 2, 4, or 8")
@@ -609,7 +708,15 @@ class _LamportMHCDeviceKernel:
             raise ValueError("MXFP8 output needs rank_lanes == 1 and hidden % 128 == 0")
         if quantize and residual_only:
             raise ValueError("a residual-only consumer has no layer input to quantize")
+        if collapse_only and (quantize or residual_only):
+            raise ValueError("a collapse-only consumer writes the BF16 collapse alone")
+        # the head's mHC collapse as SGLang's mhc_combine computes it (one FMA chain over
+        # the streams, from 0), written instead of the normalized layer input
+        self.collapse_only = collapse_only
+        self.normalize = not residual_only and not collapse_only
         self.quantize = quantize
+        # the MXFP8 output's scales per 8-row tile (the wide low-latency GEMM's input)
+        self.row_tile_scales = quantize and row_tile_scales
         self.write_layer_input = not residual_only
         self.scale_cols = hidden // MXFP8_BLOCK
         self.hidden = hidden
@@ -629,8 +736,13 @@ class _LamportMHCDeviceKernel:
         self.deadline_ns = deadline_ns
         # where dependents may launch: "end" (after the epilogue), "poll" or "start"
         self.trigger_at = {False: "end", True: "poll", "start": "start"}[early_trigger]
+        # the CTA sums of the RMSNorm cross the cluster by st.async onto an mbarrier of
+        # each CTA instead of DSMEM stores and a cluster barrier (same values, same order)
+        self.mbarrier_exchange = mbarrier_exchange and self.normalize
 
     def smem_size_in_bytes(self) -> int:
+        if self.mbarrier_exchange:
+            return 8 + (self.warps + self.cluster_size) * 4
         return (self.warps + self.cluster_size) * 4
 
     @cute.jit
@@ -700,6 +812,19 @@ class _LamportMHCDeviceKernel:
         # for this whole grid, and the launch needs every CTA of it to have triggered.
         if cutlass.const_expr(self.enable_pdl and self.trigger_at == "start"):
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.mbarrier_exchange):
+            smem = cutlass.utils.SmemAllocator()
+            exchange_barrier = smem.allocate_array(Int64, 1)
+            warp_sums = smem.allocate_array(Float32, self.warps)
+            cluster_sums = smem.allocate_array(Float32, self.cluster_size)
+            if tidx == 0:
+                cute.arch.mbarrier_init(exchange_barrier, 1)
+                cute.arch.mbarrier_init_fence()
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    exchange_barrier, self.cluster_size * 4
+                )
+            # peers may st.async into this CTA once every CTA passed this arrive
+            cute.arch.cluster_arrive_relaxed()
 
         prenorm_fragments = cute.make_rmem_tensor(
             cute.make_layout(
@@ -730,7 +855,7 @@ class _LamportMHCDeviceKernel:
             fragment = base_fragment + trip * self.fragment_stride
             if fragment < self.fragments and rank_lane == 0:
                 gamma_element = Int64(fragment) * VEC_BF16
-                if cutlass.const_expr(self.write_layer_input):
+                if cutlass.const_expr(self.normalize):
                     gamma_pointer = cute.make_ptr(
                         BFloat16,
                         (gamma.iterator + gamma_element).llvm_ptr,
@@ -868,12 +993,34 @@ class _LamportMHCDeviceKernel:
                         Int64((residual_output.iterator + output_element).toint()),
                         bf16x8_to_packed_u32x4(mixed_bf16),
                     )
-                    if cutlass.const_expr(self.write_layer_input):
+                    if cutlass.const_expr(self.collapse_only):
+                        streams = cute.make_rmem_tensor(
+                            cute.make_layout((VEC_BF16,)), Float32
+                        )
+                        streams.store(mixed_bf16.to(Float32))
+                        for element in cutlass.range_constexpr(VEC_BF16):
+                            collapse[element] = _fma_f32(
+                                pre_mix[target], streams[element], collapse[element]
+                            )
+                    elif cutlass.const_expr(self.write_layer_input):
                         collapse.store(
                             collapse.load() + mixed_bf16.to(Float32) * pre_mix[target]
                         )
                 if cutlass.const_expr(self.write_layer_input):
                     prenorm_fragments[trip, None].store(collapse.load().to(BFloat16))
+                if cutlass.const_expr(self.collapse_only):
+                    store_global_u32x4(
+                        Int64(
+                            (
+                                norm_output.iterator
+                                + (
+                                    Int64(token) * self.hidden
+                                    + Int64(fragment) * VEC_BF16
+                                )
+                            ).toint()
+                        ),
+                        bf16x8_to_packed_u32x4(prenorm_fragments[trip, None].load()),
+                    )
 
         if token == 0 and cluster_rank == 0 and tidx == 0:
             store_global_u32(
@@ -897,7 +1044,7 @@ class _LamportMHCDeviceKernel:
                         Int64((contribution_mailbox.iterator + source_element).toint())
                     )
 
-        if cutlass.const_expr(self.write_layer_input):
+        if cutlass.const_expr(self.normalize):
             thread_sum = Float32(0.0)
             for trip in cutlass.range_constexpr(self.trips):
                 fragment = base_fragment + trip * self.fragment_stride
@@ -909,21 +1056,45 @@ class _LamportMHCDeviceKernel:
                         reduction_profile=0,
                     )
 
-            smem = cutlass.utils.SmemAllocator()
-            warp_sums = smem.allocate_array(Float32, self.warps)
-            cluster_sums = smem.allocate_array(Float32, self.cluster_size)
+            if cutlass.const_expr(not self.mbarrier_exchange):
+                smem = cutlass.utils.SmemAllocator()
+                warp_sums = smem.allocate_array(Float32, self.warps)
+                cluster_sums = smem.allocate_array(Float32, self.cluster_size)
             cta_sum = _group_leader_block_sum(
                 thread_sum,
                 warp_sums,
                 self.warps,
                 self.rank_lanes,
             )
-            if tidx < self.cluster_size:
-                local_slot = cluster_sums + cluster_rank
-                remote_slot = map_shared_to_peer(local_slot, Int32(tidx))
-                store_shared_cluster_f32(remote_slot, cta_sum)
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
+            if cutlass.const_expr(self.mbarrier_exchange):
+                cute.arch.cluster_wait()
+                if tidx < self.cluster_size:
+                    _st_async_peer_f32(
+                        cluster_sums + cluster_rank,
+                        cta_sum,
+                        exchange_barrier,
+                        Int32(tidx),
+                    )
+                received = _mbarrier_try_wait_cluster(exchange_barrier)
+                polls = Int32(0)
+                started = Int64(0)
+                while received == Int32(0):
+                    if cutlass.const_expr(self.deadline_ns > 0):
+                        polls = polls + 1
+                        if polls % _DEADLINE_POLLS == 0:
+                            now = global_timer_ns()
+                            if started == Int64(0):
+                                started = now
+                            if now - started > Int64(self.deadline_ns):
+                                fault_at_null()
+                    received = _mbarrier_try_wait_cluster(exchange_barrier)
+            else:
+                if tidx < self.cluster_size:
+                    local_slot = cluster_sums + cluster_rank
+                    remote_slot = map_shared_to_peer(local_slot, Int32(tidx))
+                    store_shared_cluster_f32(remote_slot, cta_sum)
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
             full_sum = Float32(0.0)
             for peer in cutlass.range_constexpr(self.cluster_size):
                 full_sum = full_sum + cute.arch.load(
@@ -982,31 +1153,40 @@ class _LamportMHCDeviceKernel:
                             ),
                         )
                         if fragment % FRAGMENTS_PER_MXFP8_BLOCK == 0:
-                            quant_scales[
-                                compute_sf_index_swizzled_128x4_gpu(
-                                    token,
-                                    fragment // FRAGMENTS_PER_MXFP8_BLOCK,
-                                    Int32(self.scale_cols),
+                            col = fragment // FRAGMENTS_PER_MXFP8_BLOCK
+                            if cutlass.const_expr(self.row_tile_scales):
+                                offset = _sf_index_row_tiles(
+                                    token, col, self.scale_cols
                                 )
-                            ] = scale.to(Uint8)
+                            else:
+                                offset = compute_sf_index_swizzled_128x4_gpu(
+                                    token, col, Int32(self.scale_cols)
+                                )
+                            quant_scales[offset] = scale.to(Uint8)
 
             if cutlass.const_expr(self.quantize):
                 # Zero the scales of the padding rows, as FlashInfer's quantize
-                # does, one 4-column word per store, spread over the whole grid.
+                # does, one 4-column word per store, spread over the whole grid
+                # (row tiles: only the last tile's rows past m are read).
                 m, _, _ = cute.arch.grid_dim()
                 words_per_row = self.scale_cols // SCALE_TILE_COLS
-                padded_m = (
-                    (m + SCALE_TILE_ROWS - 1) // SCALE_TILE_ROWS * SCALE_TILE_ROWS
+                pad_to = (
+                    ROW_TILE_ROWS
+                    if cutlass.const_expr(self.row_tile_scales)
+                    else SCALE_TILE_ROWS
                 )
+                padded_m = (m + pad_to - 1) // pad_to * pad_to
                 pad_words = (padded_m - m) * words_per_row
                 word = (token * self.cluster_size + cluster_rank) * self.threads + tidx
                 while word < pad_words:
                     row = m + word // words_per_row
-                    offset = compute_sf_index_swizzled_128x4_gpu(
-                        row,
-                        word % words_per_row * SCALE_TILE_COLS,
-                        Int32(self.scale_cols),
-                    )
+                    col = word % words_per_row * SCALE_TILE_COLS
+                    if cutlass.const_expr(self.row_tile_scales):
+                        offset = _sf_index_row_tiles(row, col, self.scale_cols)
+                    else:
+                        offset = compute_sf_index_swizzled_128x4_gpu(
+                            row, col, Int32(self.scale_cols)
+                        )
                     store_global_u32(quant_scales.iterator + offset, Uint32(0))
                     word = word + m * self.cluster_size * self.threads
 
@@ -1026,6 +1206,10 @@ class AllReduceMHC:
     ``early_trigger``, the consumer lets the next kernel launch right after its
     poll instead of after its epilogue. With ``hop_b_start_trigger``, the quantized
     and residual-only consumers (the MoE post's) let it launch at their start.
+    With ``mbarrier_exchange``, the consumers' RMSNorm sums cross the cluster by
+    st.async onto mbarriers instead of a cluster barrier (bitwise). With
+    ``final_collapse``, ``finalize(..., collapse=True)`` also writes the streams'
+    collapse as the model head's ``mhc_combine`` does, for the last layer.
     """
 
     def __init__(
@@ -1041,6 +1225,10 @@ class AllReduceMHC:
         residual_only: bool = False,
         early_trigger: bool = False,
         hop_b_start_trigger: bool = False,
+        row_tile_layer_input: bool = False,
+        publish_trigger_max_rows: int = 0,
+        mbarrier_exchange: bool = False,
+        final_collapse: bool = False,
     ) -> None:
         self.hidden_size = hidden = hidden_size
         self.hc_mult = hc = hc_mult
@@ -1079,41 +1267,52 @@ class AllReduceMHC:
                 Int32(capacity),
                 current_cu_stream(),
             )
-            self._finalize_publish = cute.compile(
-                _QuadFinalizePublishDeviceKernel(
-                    hidden=hidden,
-                    top_k=top_k,
-                    tp=tp,
-                    rank=rank,
-                    capacity_m=capacity,
-                    threads=128,
-                    # DSV4.1's router folds the scale into the weights.
-                    routed_scaling_factor=1.0,
-                    include_shared_expert=True,
-                    load_shared_expert_before_pdl=False,
-                    enable_pdl=True,
-                    prefetch_group=top_k,
-                    fp32_weights=True,
-                    # SGLang's order: the routed sum rounds to BF16 before the
-                    # shared-expert add, as its unfused finalize returns it.
-                    round_routed=True,
-                ),
-                make_fake_dynamic_compact_tensor(
-                    BFloat16, alignment=16, divisibility=hidden
-                ),
-                make_fake_dynamic_compact_tensor(
-                    Float32, alignment=4, divisibility=top_k
-                ),
-                make_fake_dynamic_compact_tensor(
-                    Int32, alignment=4, divisibility=top_k
-                ),
-                make_fake_dynamic_compact_tensor(
-                    BFloat16, alignment=16, divisibility=hidden
-                ),
-                make_fake_compact_tensor(Int32, (2,), assumed_align=4),
-                Int64(0),
-                Int32(capacity),
-                current_cu_stream(),
+
+            def compile_finalize_publish(trigger_after_wait: bool):
+                return cute.compile(
+                    _QuadFinalizePublishDeviceKernel(
+                        hidden=hidden,
+                        top_k=top_k,
+                        tp=tp,
+                        rank=rank,
+                        capacity_m=capacity,
+                        threads=128,
+                        # DSV4.1's router folds the scale into the weights.
+                        routed_scaling_factor=1.0,
+                        include_shared_expert=True,
+                        load_shared_expert_before_pdl=False,
+                        enable_pdl=True,
+                        prefetch_group=top_k,
+                        fp32_weights=True,
+                        # SGLang's order: the routed sum rounds to BF16 before the
+                        # shared-expert add, as its unfused finalize returns it.
+                        round_routed=True,
+                        trigger_after_wait=trigger_after_wait,
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        BFloat16, alignment=16, divisibility=hidden
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        Float32, alignment=4, divisibility=top_k
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        Int32, alignment=4, divisibility=top_k
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        BFloat16, alignment=16, divisibility=hidden
+                    ),
+                    make_fake_compact_tensor(Int32, (2,), assumed_align=4),
+                    Int64(0),
+                    Int32(capacity),
+                    current_cu_stream(),
+                )
+
+            self._finalize_publish = compile_finalize_publish(False)
+            # slot hop_b_quad_trigger: the trigger-after-wait variant at up to
+            # publish_trigger_max_rows rows only; wider rows keep the end trigger
+            self._publish_trigger_max_rows = publish_trigger_max_rows
+            self._finalize_publish_early = (
+                compile_finalize_publish(True) if publish_trigger_max_rows > 0 else None
             )
             # Stand-ins for the MXFP8 outputs of the unquantized variant,
             # which never touches them.
@@ -1121,7 +1320,12 @@ class AllReduceMHC:
             no_quant_cute = to_cute(self._no_quant_output, 16)
             self._no_quant_args = (no_quant_cute, no_quant_cute)
 
-            def compile_collective(quantize: bool, residual_only: bool = False):
+            def compile_collective(
+                quantize: bool,
+                residual_only: bool = False,
+                row_tiles: bool = False,
+                collapse_only: bool = False,
+            ):
                 if quantize:
                     quant_fakes = (
                         make_fake_dynamic_compact_tensor(
@@ -1153,6 +1357,9 @@ class AllReduceMHC:
                             if hop_b_start_trigger and (quantize or residual_only)
                             else early_trigger
                         ),
+                        row_tile_scales=row_tiles,
+                        mbarrier_exchange=mbarrier_exchange,
+                        collapse_only=collapse_only,
                     ),
                     make_fake_compact_tensor(
                         BFloat16,
@@ -1189,9 +1396,20 @@ class AllReduceMHC:
             self._collective_quant = (
                 compile_collective(quantize=True) if quantize_layer_input else None
             )
+            # the layer input's scales per 8-row tile, for the wide low-latency GEMM
+            self._collective_quant_rt = (
+                compile_collective(quantize=True, row_tiles=True)
+                if quantize_layer_input and row_tile_layer_input
+                else None
+            )
             self._collective_residual = (
                 compile_collective(quantize=False, residual_only=True)
                 if residual_only
+                else None
+            )
+            self._collective_collapse = (
+                compile_collective(quantize=False, collapse_only=True)
+                if final_collapse
                 else None
             )
             # Stand-in for the norm weight the residual-only variant never reads.
@@ -1276,6 +1494,7 @@ class AllReduceMHC:
         norm_weight: torch.Tensor | None,
         norm_eps: float,
         mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        collapse: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """``__call__`` for a MoE output left unfinalized.
 
@@ -1294,6 +1513,10 @@ class AllReduceMHC:
             norm_weight: [hidden] BF16 RMSNorm weight (None with ``pre``).
             norm_eps: RMSNorm epsilon.
             mxfp8_out: as in ``__call__``.
+            collapse: with ``pre`` and no ``norm_weight`` (built with
+                ``final_collapse``): the second output is the [M, hidden] BF16
+                collapse ``sum_k pre[k] * streams[k]``, bitwise SGLang's
+                ``mhc_combine`` of the streams, not normalized.
 
         """
         if self._published is not None:
@@ -1312,7 +1535,12 @@ class AllReduceMHC:
             or expanded_idx_to_permuted_idx.numel() != m * top_k
         ):
             raise ValueError("expanded_idx_to_permuted_idx must be int32 [M, top_k]")
-        self._finalize_publish(
+        finalize_publish = (
+            self._finalize_publish_early
+            if m <= self._publish_trigger_max_rows
+            else self._finalize_publish
+        )
+        finalize_publish(
             to_cute_dynamic(gemm2_permuted.flatten(), 16, divisibility=hidden),
             to_cute_dynamic(expert_weights.flatten(), 4, divisibility=top_k),
             to_cute_dynamic(
@@ -1324,6 +1552,8 @@ class AllReduceMHC:
             Int32(m),
             current_cu_stream(),
         )
+        if collapse:
+            return self._collect_collapse(residual, post, comb, pre, m)
         return self._collect(
             residual, post, comb, pre, norm_weight, norm_eps, m, mxfp8_out
         )
@@ -1363,6 +1593,32 @@ class AllReduceMHC:
         ):
             raise ValueError("unexpected mix shapes")
 
+    def _collect_collapse(self, residual, post, comb, pre, m):
+        """(post-mixed streams, their BF16 collapse with ``pre``)."""
+        if self._collective_collapse is None:
+            raise ValueError("built without final_collapse")
+        if pre is None:
+            raise ValueError("the collapse needs the pre-mix")
+        hidden, hc = self.hidden_size, self.hc_mult
+        residual_output = torch.empty_like(residual)
+        collapsed = torch.empty((m, hidden), dtype=torch.bfloat16, device=pre.device)
+        self._collective_collapse(
+            to_cute(self._mailbox.flatten(), 16),
+            to_cute_dynamic(residual.flatten(), 16, divisibility=hc * hidden),
+            to_cute_dynamic(post.flatten(), 4, divisibility=hc),
+            to_cute_dynamic(comb.flatten(), 4, divisibility=hc * hc),
+            to_cute_dynamic(pre.flatten(), 4, divisibility=hc),
+            to_cute(self._no_norm_weight, 16),
+            to_cute_dynamic(residual_output.flatten(), 16, divisibility=hc * hidden),
+            to_cute_dynamic(collapsed.flatten(), 16, divisibility=hidden),
+            *self._no_quant_args,
+            to_cute(self._stage_state, 4),
+            Float32(0.0),
+            Int32(m),
+            current_cu_stream(),
+        )
+        return residual_output, collapsed
+
     def _collect(
         self,
         residual: torch.Tensor,
@@ -1395,14 +1651,24 @@ class AllReduceMHC:
             if mxfp8_out is None:
                 collective, quant_args = self._collective, self._no_quant_args
             else:
-                if self._collective_quant is None:
-                    raise ValueError("built without quantize_layer_input")
+                # a RowTileMxfp8 asks for the row-tile scale layout
+                row_tiles = isinstance(mxfp8_out, mxfp8_ll.RowTileMxfp8)
+                collective = (
+                    self._collective_quant_rt if row_tiles else self._collective_quant
+                )
+                if collective is None:
+                    raise ValueError(
+                        "built without quantize_layer_input"
+                        + (" / row_tile_layer_input" if row_tiles else "")
+                    )
                 values, scales = mxfp8_out
-                if values.shape != (m, hidden) or scales.numel() != (
-                    mxfp8_scale_bytes(m, hidden)
-                ):
+                scale_bytes = (
+                    mxfp8_ll.scale_bytes(m, hidden)
+                    if row_tiles
+                    else mxfp8_scale_bytes(m, hidden)
+                )
+                if values.shape != (m, hidden) or scales.numel() != scale_bytes:
                     raise ValueError("mxfp8_out does not match the layer input")
-                collective = self._collective_quant
                 quant_args = (
                     to_cute_dynamic(
                         values.view(torch.uint8).flatten(), 16, divisibility=hidden

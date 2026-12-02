@@ -71,7 +71,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device=device,
             tp_sync=tp_sync,
-            simulated_correct_len=simulated,
+            simulated_num_correct_drafts=simulated,
             fused_accept_tail=fused,
         )
         epilogue._static_epilogue(

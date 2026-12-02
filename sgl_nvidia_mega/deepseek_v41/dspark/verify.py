@@ -66,7 +66,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         device,
         tp_sync,
         commit_ctx=None,
-        simulated_correct_len=None,
+        simulated_num_correct_drafts=None,
         simulate_fold=False,
         fused_accept_tail=True,
         deferred_draft_kv=None,
@@ -78,7 +78,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             device=device,
             tp_sync=tp_sync,
             commit_ctx=commit_ctx,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
             simulate_fold=simulate_fold,
         )
         self._fused_accept_tail = bool(fused_accept_tail) and not tp_sync.enabled(
@@ -129,11 +129,11 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated commit lengths in commit_lens_buf.
+        # Both accept branches leave the ungated commit lengths in accept_lens_buf.
         committed_engram = self._commit_engram_history(
             io.candidates,
             io.req_pool_indices,
-            self.commit_lens_buf[:bs],
+            self.accept_lens_buf[:bs],
             verify_lens,
             gate,
         )
@@ -145,7 +145,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             self.commit_ctx.draft_model.store_verify_commit(
                 req_pool_indices=io.req_pool_indices,
                 verify_hidden=io.hidden,
-                commit_lens=self.commit_lens_buf[:bs],
+                commit_lens=self.accept_lens_buf[:bs],
                 stride=self.stride,
                 valid=gated_commit_lens > 0,
             )
@@ -194,7 +194,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             block = self.read_block_accept_lens(bs)
             if block is not None:
                 # The static tail never cap-trims (it writes cap_trim_lens 0).
-                block.copy_(self.commit_lens_buf[:bs])
+                block.copy_(self.accept_lens_buf[:bs])
             return gated_commit_lens
         commit_lens = self._accept(
             candidates=io.candidates,
@@ -237,13 +237,13 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             seq_lens=seq_lens,
             verify_lens=verify_lens,
             gate=self.inject_gate_buf,
-            correct_len_out=self.correct_len_buf,
+            num_correct_drafts_out=self.num_correct_drafts_buf,
             bonus_out=self.bonus_buf,
             cap_trim_lens_out=self.cap_trim_lens_buf,
-            commit_lens_out=self.commit_lens_buf,
+            accept_lens_out=self.accept_lens_buf,
             new_seq_lens_out=self.new_seq_lens_buf,
             out_tokens_out=self.out_tokens_buf,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
         )
@@ -318,7 +318,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             verify_num_draft_tokens=self.stride,
             tp_sync=self._tp_sync,
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             target_logits=None if self.simulate_fold else logits,
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
@@ -337,7 +337,7 @@ def build_block_accept(
     verify_num_draft_tokens: int,
     tp_sync: SpecTpSync,
     sync_site: SpecTpSyncSite,
-    simulated_correct_len: Optional[torch.Tensor] = None,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
@@ -348,9 +348,9 @@ def build_block_accept(
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
-    if simulated_correct_len is not None:
+    if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
-        correct_len = simulated_correct_len.repeat(bs).to(correct_len.dtype)
+        correct_len = simulated_num_correct_drafts.repeat(bs).to(correct_len.dtype)
         if simulate_bonus_sampling_info is not None:
             assert target_logits is not None and simulated_bonus_seed is not None
             bonus = sample_simulated_bonus(
@@ -415,26 +415,45 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": (
         "7ef8512f41c9b673",
         "3176c2ef6f463b4c",
+        "42a5ee5a28c214d7",
     ),
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "8e1b2852bcbd4db0",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "462357ae9ddd1793",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": (
+        "8e1b2852bcbd4db0",
+        "1ef953d58e959567",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": (
+        "462357ae9ddd1793",
+        "e989047cad78728f",
+    ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": "cdef489a190def6e",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": (
+        "cdef489a190def6e",
+        "bd6b1a0007d90310",
+    ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "b090f895e2eb2f65",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "16a7931956b861d3",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": (
+        "16a7931956b861d3",
+        "9dc681d9665df630",
+    ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": (
         "548c220dd6ed45c5",
         "905049bcb76573a4",
+        "aa3dfd92aa0e08b6",
+        "5da2ef54f303b316",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": (
         "925202fcb72151e3",
         "4d2e19e1422d14bc",
+        "c2d022ea228aad1f",
+        "df30931aca9d3b9a",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": (
         "a040c2fabc3a2966",
         "6439513f60924b64",
+        "a436c8152d4b8682",
+        "100435cc8658bc14",
     ),
 }
 
@@ -491,8 +510,8 @@ SGLANG_READS = {
         "bonus_buf",
         "cap_trim_lens_buf",
         "commit_ctx",
-        "commit_lens_buf",
-        "correct_len_buf",
+        "accept_lens_buf",
+        "num_correct_drafts_buf",
         "folds_static_commit",
         "gamma",
         "inject_gate_buf",
@@ -505,7 +524,7 @@ SGLANG_READS = {
         "sim_seed_buf",
         "sim_temperatures_buf",
         "simulate_fold",
-        "simulated_correct_len",
+        "simulated_num_correct_drafts",
         "stride",
         "verify_lens_buf",
     ),

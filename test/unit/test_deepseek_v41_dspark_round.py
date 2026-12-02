@@ -101,7 +101,7 @@ def test_verify_step_commits_round_data(
         ProcessorRows,
         SamplingBatchInfo,
     )
-    from sglang.srt.sampling.sampling_pipeline import VerifyStep
+    from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
     from sglang.srt.sampling.verify_accept import BlockAccept
 
     class FirstRowProcessor(CustomLogitProcessor):
@@ -160,17 +160,35 @@ def test_verify_step_commits_round_data(
         batch.sampling_info.custom_logit_processors = [
             ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
         ]
-    verify = VerifyStep(
-        batch=batch,
-        facts=batch.sampling_info.facts,
-        watermark=None,
-    )
+    events = []
+    positions = torch.arange(bs * width).reshape(bs, width)
+
+    def bind_watermark(info):
+        assert info is batch.sampling_info.watermark
+        events.append("watermark")
+        return None
+
+    pipeline = SamplingPipeline(sampler=None, watermark=NS(bind_verify=bind_watermark))
+
+    def bind_verify(actual_batch, rows):
+        assert actual_batch is batch
+        assert rows.draft_tokens is candidates
+        assert rows.positions is positions
+        assert rows.is_block and not rows.full_mask
+        return pipeline.bind_verify(actual_batch, rows)
+
+    from_block = runtime.HostVerifyTree.from_block
+
+    def host_tree(tokens):
+        assert events == ["watermark"]
+        events.append("host_tree")
+        return from_block(tokens)
+
+    monkeypatch.setattr(runtime.HostVerifyTree, "from_block", host_tree)
     obj.device, obj.gamma, obj.verify_num_draft_tokens = "cpu", width - 1, width
     obj._block_pos_offsets = torch.arange(width)
     obj.target_worker = NS(
-        model_runner=NS(
-            model=object(), sampling_pipeline=NS(plan_verify=lambda *a, **kw: verify)
-        )
+        model_runner=NS(model=object(), sampling_pipeline=NS(bind_verify=bind_verify))
     )
     engram_lens, committed_lens = torch.zeros(bs), torch.zeros(bs)
     kv = torch.zeros_like(hidden)
@@ -214,17 +232,23 @@ def test_verify_step_commits_round_data(
         return accept
 
     obj._verify_epilogue = epilogue
+
+    def target_verify(**kw):
+        assert events == (
+            ["watermark", "host_tree"] if first_row_only else ["watermark"]
+        )
+        events.append("target")
+        return NS(logits_output=logits, can_run_cuda_graph=path != "eager")
+
     obj._verify_executor = NS(
         verify_epilogue=epilogue,
         begin_simulated_step=lambda: None,
-        run_non_compact=lambda **kw: NS(
-            logits_output=logits, can_run_cuda_graph=path != "eager"
-        ),
+        run_non_compact=target_verify,
         accept_and_finalize=eager_or_folded_accept,
     )
     obj._sampling_accept_graph = NS(run=lambda **kw: accept, committed_engram=False)
     obj._commit_target_mamba_states_after_verify = lambda **kw: committed_lens.copy_(
-        kw["commit_lens"]
+        kw["accept_lens"]
     )
 
     def commit_hidden(**kw):
@@ -239,7 +263,7 @@ def test_verify_step_commits_round_data(
 
     obj._publish_acceptance = publish
     obj._verify_inputs_ready = obj._deferred_draft_kv = None
-    obj._simulated_correct_len = torch.tensor([1]) if simulated_greedy else None
+    obj._simulated_num_correct_drafts = torch.tensor([1]) if simulated_greedy else None
     obj._simulate_acc_len = 2 if simulated_greedy else 0
     obj._simulate_acc_greedy = simulated_greedy
     obj._sim_draw_ahead = False
@@ -251,7 +275,7 @@ def test_verify_step_commits_round_data(
     monkeypatch.setattr(
         runtime,
         "alloc_verify_window",
-        lambda **kw: NS(positions_2d=torch.zeros(bs, width)),
+        lambda **kw: NS(positions_2d=positions),
     )
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
@@ -357,7 +381,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
     assert obj._build_refusal == reason
     assert obj._metadata is None
     assert not hasattr(worker, "_metadata")
-    assert obj._simulated_correct_len is scalar
+    assert obj._simulated_num_correct_drafts is scalar
     assert obj._verify_executor._simulated_acc_len_rng is rng
     if legacy:
         assert obj._deferred_draft_kv is None

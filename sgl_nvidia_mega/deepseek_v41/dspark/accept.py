@@ -207,7 +207,7 @@ class VerifyExecutor(TargetVerifyExecutor):
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -224,6 +224,8 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:TargetVerifyExecutor.accept_and_finalize": (
         "ea0601fded343e97",
         "34f114536d789c3e",
+        "05ca8525ea59ef92",
+        "38ae954af338f2f7",
     ),
 }
 
@@ -272,7 +274,7 @@ SGLANG_READS = {
         "_draft_probs",
         "_simulated_acc_len_rng",
         "_simulated_bonus_seed",
-        "_simulated_correct_len",
+        "_simulated_num_correct_drafts",
         "_tp_sync",
         "gamma",
         "verify_epilogue",

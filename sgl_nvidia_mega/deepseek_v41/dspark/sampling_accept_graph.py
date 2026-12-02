@@ -106,7 +106,7 @@ def sampling_accept_commit_lens(
         rejection_noise=rejection_noise,
     )
     bonus_logits = io.logits
-    if epilogue.simulated_correct_len is not None:
+    if epilogue.simulated_num_correct_drafts is not None:
         bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
         bonus_logits = None
     commit_lens = build_block_accept(
@@ -119,7 +119,7 @@ def sampling_accept_commit_lens(
         verify_num_draft_tokens=stride,
         tp_sync=tp_sync,
         sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
-        simulated_correct_len=epilogue.simulated_correct_len,
+        simulated_num_correct_drafts=epilogue.simulated_num_correct_drafts,
         target_logits=bonus_logits,
         out=epilogue.read_accept(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
@@ -264,7 +264,10 @@ class DsparkSamplingAcceptGraph:
 
 # The plugin includes sglang#52529; these digests still identify the host originals.
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": "b1d885e4b6890aa0",
+    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": (
+        "b1d885e4b6890aa0",
+        "5de2dc88e1d80f21",
+    ),
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.__init__": "fc7bb6ed0c2ac3bf",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.run": "7a767e1820db1bf8",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph._run": "3ea83b9c13b112b0",

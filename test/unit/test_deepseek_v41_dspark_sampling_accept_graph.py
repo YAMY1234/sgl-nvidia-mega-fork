@@ -208,8 +208,8 @@ def test_cpu_region_keeps_each_verify_graphs_hidden(monkeypatch):
     epi.begin_static_step(bs, armed=False)
 
     def accept(io, *, verify_lens, gate, gated, **_):
-        epi.commit_lens_buf.fill_(1)
-        return torch.minimum(epi.commit_lens_buf, verify_lens) * gate
+        epi.accept_lens_buf.fill_(1)
+        return torch.minimum(epi.accept_lens_buf, verify_lens) * gate
 
     monkeypatch.setattr(epi, "_accept_static_greedy", accept)
     monkeypatch.setattr(sag, "sampling_accept_commit_lens", accept)

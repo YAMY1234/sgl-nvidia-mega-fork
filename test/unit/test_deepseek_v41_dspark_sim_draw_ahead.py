@@ -36,13 +36,13 @@ def _worker():
         verify_num_draft_tokens=GAMMA + 1,
         device="cpu",
         tp_sync=SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False),
-        simulated_correct_len=correct_len,
+        simulated_num_correct_drafts=correct_len,
         simulate_fold=True,
     )
     executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
     executor.gamma = GAMMA
     executor._simulate_acc_len = 3.51
-    executor._simulated_correct_len = correct_len
+    executor._simulated_num_correct_drafts = correct_len
     executor._simulated_acc_len_rng = simulated_acc_len_generator(1234)
     executor._simulated_bonus_seed = None
     executor.verify_epilogue = epilogue
@@ -60,7 +60,7 @@ def _draft_stand_in():
 def _snapshot(w):
     e = w._verify_executor.verify_epilogue
     return (
-        int(w._verify_executor._simulated_correct_len.item()),
+        int(w._verify_executor._simulated_num_correct_drafts.item()),
         int(e.sim_seed_buf.item()),
         e.sim_temperatures_buf[:BS].tolist(),
     )
@@ -112,7 +112,7 @@ def test_alternating_stock_and_plugin_keeps_one_simulation_sequence():
         tp_sync=object(),
         verify_epilogue=plugin._verify_executor.verify_epilogue,
         simulate_acc_len=3.51,
-        simulated_correct_len=shared._simulated_correct_len,
+        simulated_num_correct_drafts=shared._simulated_num_correct_drafts,
         simulated_acc_len_rng=shared._simulated_acc_len_rng,
     )
     for step in range(40):

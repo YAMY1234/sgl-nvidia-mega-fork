@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # From SGLang python/sglang/kernels/ops/mamba/qwen4_short_conv.py: the one-launch target-verify short conv that commit added
-# (``_note_once`` through ``_launch_verify_conv_one_kernel``, unchanged) and its branch
+# (``_note_once`` through ``_launch_verify_conv_one_kernel``) and its branch
 # in ``fused_qwen4_verify_conv``, whose SGLANG_OPT_PLE_FUSED_VERIFY_CONV read became the
 # ``one_kernel`` argument. The rest of that function (the stock prepare + F.conv1d +
-# finish chain) is SGLang main's ``fused_qwen4_verify_conv``, which is the same code.
+# finish chain) is SGLang main's ``fused_qwen4_verify_conv``. Both paths use the
+# host's optional intermediate-state row indices.
 """The Qwen4 PLE target-verify short conv in one launch.
 
 ``fused_qwen4_verify_conv`` is SGLang main's function of that name (prepare, F.conv1d,
@@ -51,6 +52,7 @@ def fused_qwen4_verify_conv(
     intermediate,
     *,
     one_kernel=True,
+    intermediate_state_indices=None,
 ):
     from sglang.kernels.ops.mamba.qwen4_short_conv import (
         can_fuse_qwen4_verify_conv,
@@ -60,6 +62,12 @@ def fused_qwen4_verify_conv(
         x, residual, weight, state, state_indices, valid, width, dilation, intermediate
     ):
         raise ValueError("unsupported input for Qwen4 PLE verify convolution")
+    if intermediate_state_indices is not None and (
+        intermediate_state_indices.shape != state_indices.shape
+        or intermediate_state_indices.dtype not in (torch.int32, torch.int64)
+        or intermediate_state_indices.device != x.device
+    ):
+        raise ValueError("invalid intermediate state indices for Qwen4 PLE verify")
     output = torch.empty_like(x)
     if x.shape[0] == 0:
         return output
@@ -90,6 +98,7 @@ def fused_qwen4_verify_conv(
                 dilation,
                 intermediate,
                 output,
+                intermediate_state_indices,
             )
             return output
         _note_once(
@@ -102,15 +111,24 @@ def fused_qwen4_verify_conv(
             state_len + width,
         )
     return _stock_verify_conv(
-        x, residual, weight, state, state_indices, valid, width, dilation, intermediate
+        x,
+        residual,
+        weight,
+        state,
+        state_indices,
+        valid,
+        width,
+        dilation,
+        intermediate,
+        intermediate_state_indices=intermediate_state_indices,
     )
 
 
-def _stock_verify_conv(*args):
+def _stock_verify_conv(*args, **kwargs):
     """SGLang main's prepare + F.conv1d + finish chain."""
     from sglang.kernels.ops.mamba.qwen4_short_conv import fused_qwen4_verify_conv
 
-    return fused_qwen4_verify_conv(*args)
+    return fused_qwen4_verify_conv(*args, **kwargs)
 
 
 def _note_once(key, fmt, *args):
@@ -209,6 +227,7 @@ def _verify_conv_windows_contiguous(
     intermediate_ptr,
     req,
     slot,
+    cache_row,
     part,
     offsets,
     state_stride0,
@@ -242,7 +261,7 @@ def _verify_conv_windows_contiguous(
             value = tl.where(col < STATE_LEN, state, x)
         else:
             value = tl.zeros([BLOCK], dtype=x_ptr.dtype.element_ty)
-        tl.store(intermediate_ptr + req * cache_stride0 + offsets, value, mask)
+        tl.store(intermediate_ptr + cache_row * cache_stride0 + offsets, value, mask)
     else:
         step = offsets // (CHANNELS * STATE_LEN)
         within = offsets - step * (CHANNELS * STATE_LEN)
@@ -261,7 +280,7 @@ def _verify_conv_windows_contiguous(
             other=0,
         )
         value = tl.where(valid, tl.where(col < STATE_LEN, state, x), 0)
-        tl.store(intermediate_ptr + req * cache_stride0 + offsets, value, mask)
+        tl.store(intermediate_ptr + cache_row * cache_stride0 + offsets, value, mask)
 
 
 @triton.jit
@@ -272,6 +291,7 @@ def _verify_conv_windows(
     intermediate_ptr,
     req,
     slot,
+    cache_row,
     part,
     state_stride0,
     state_stride1,
@@ -298,6 +318,7 @@ def _verify_conv_windows(
             intermediate_ptr,
             req,
             slot,
+            cache_row,
             part,
             offsets,
             state_stride0,
@@ -330,7 +351,7 @@ def _verify_conv_windows(
         value = tl.where(valid, tl.where(col < STATE_LEN, state, x), 0)
         tl.store(
             intermediate_ptr
-            + req * cache_stride0
+            + cache_row * cache_stride0
             + step * cache_stride1
             + channel * cache_stride2
             + state_col * cache_stride3,
@@ -349,10 +370,12 @@ def _qwen4_verify_conv_one_kernel(
     valid_ptr,
     output_ptr,
     intermediate_ptr,
+    intermediate_indices_ptr,
     state_stride0,
     state_stride1,
     state_stride2,
     index_stride,
+    intermediate_index_stride,
     weight_stride0,
     weight_stride2,
     cache_stride0,
@@ -366,6 +389,7 @@ def _qwen4_verify_conv_one_kernel(
     DILATION: tl.constexpr,
     CONV_BLOCKS: tl.constexpr,
     HAS_INTERMEDIATE: tl.constexpr,
+    HAS_INTERMEDIATE_INDICES: tl.constexpr,
     BLOCK_W: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -404,6 +428,11 @@ def _qwen4_verify_conv_one_kernel(
             BLOCK_C,
         )
     elif HAS_INTERMEDIATE:
+        cache_row = req
+        if HAS_INTERMEDIATE_INDICES:
+            cache_row = tl.load(
+                intermediate_indices_ptr + req * intermediate_index_stride
+            ).to(tl.int64)
         _verify_conv_windows(
             x_ptr,
             state_ptr,
@@ -411,6 +440,7 @@ def _qwen4_verify_conv_one_kernel(
             intermediate_ptr,
             req,
             slot,
+            cache_row,
             part - CONV_BLOCKS,
             state_stride0,
             state_stride1,
@@ -448,6 +478,7 @@ def _launch_verify_conv_one_kernel(
     dilation,
     intermediate,
     output,
+    intermediate_state_indices=None,
 ):
     requests = state_indices.numel()
     channels, state_len = state.shape[1:]
@@ -474,8 +505,12 @@ def _launch_verify_conv_one_kernel(
         valid,
         output,
         intermediate if has_intermediate else x,
+        intermediate_state_indices,
         *state.stride(),
         state_indices.stride(0),
+        intermediate_state_indices.stride(0)
+        if intermediate_state_indices is not None
+        else 0,
         weight.stride(0),
         weight.stride(2),
         *(intermediate.stride() if has_intermediate else (0, 0, 0, 0)),
@@ -486,6 +521,7 @@ def _launch_verify_conv_one_kernel(
         DILATION=dilation,
         CONV_BLOCKS=conv_blocks,
         HAS_INTERMEDIATE=has_intermediate,
+        HAS_INTERMEDIATE_INDICES=intermediate_state_indices is not None,
         BLOCK_W=max(2, triton.next_power_of_2(width)),
         BLOCK_C=_ONE_KERNEL_BLOCK_C,
         BLOCK=_ONE_KERNEL_BLOCK,

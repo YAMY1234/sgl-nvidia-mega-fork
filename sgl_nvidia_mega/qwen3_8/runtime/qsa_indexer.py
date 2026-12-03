@@ -171,9 +171,13 @@ SGLANG_READS = {
     "kernels/ops/attention/qsa_indexer.py": ("qsa_index_q_norm_rope_store",),
 }
 
-# _project_qk mirrors project_qk when BF16 pins are on
+# _project_qk mirrors project_qk when BF16 pins are on. It serves decode/verify
+# without the prefill query_slice added for TP-sharded prefill.
 SGLANG_MIRRORS = {
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": "0df8761ad501b30a",
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": (
+        "0df8761ad501b30a",
+        "e880a7499e73f953",
+    ),
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the

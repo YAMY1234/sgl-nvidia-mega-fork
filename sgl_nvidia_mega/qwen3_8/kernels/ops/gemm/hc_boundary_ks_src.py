@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# From SGLang python/sglang/kernels/ops/gemm/hc_boundary_ks_src.py; unchanged.
+# Adapted from SGLang python/sglang/kernels/ops/gemm/hc_boundary_ks_src.py.
 """CUDA source of the K-sliced one-launch HC boundary (see hc_boundary_ks.py).
 
 Kept as a Python string so the module ships with the Python sources; the loader writes it to a
@@ -709,6 +709,21 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_ks_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------- host
+// Resolve through libcudart: pip CUDA toolkits do not ship a libcuda link stub.
+inline auto encode_tiled_fn() {
+  static const auto fn = [] {
+    void* symbol = nullptr;
+    cudaDriverEntryPointQueryResult status;
+    host::RuntimeCheck(
+        cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &symbol, 12000, cudaEnableDefault, &status) == cudaSuccess,
+        "hc_boundary_ks: CUDA driver entry query failed");
+    host::RuntimeCheck(status == cudaDriverEntryPointSuccess && symbol != nullptr,
+                       "hc_boundary_ks: cuTensorMapEncodeTiled unavailable");
+    return reinterpret_cast<decltype(&::cuTensorMapEncodeTiled)>(symbol);
+  }();
+  return fn;
+}
+
 inline CUtensorMap make_map(const void* base, uint64_t cols, uint64_t rows, uint64_t row_stride_bytes,
                             uint32_t box_cols, uint32_t box_rows) {
   CUtensorMap map{};
@@ -716,7 +731,7 @@ inline CUtensorMap make_map(const void* base, uint64_t cols, uint64_t rows, uint
   uint64_t stride[1] = {row_stride_bytes};
   uint32_t box[2] = {box_cols, box_rows};
   uint32_t elem_stride[2] = {1, 1};
-  const CUresult res = cuTensorMapEncodeTiled(
+  const CUresult res = encode_tiled_fn()(
       &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(base), dim, stride, box, elem_stride,
       CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);

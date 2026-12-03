@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # From SGLang python/sglang/kernels/ops/embeddings/qwen4_ple_verify_prepare.py
-# , unchanged.
+# with forward-resolved state slots and stable intermediate rows.
 """Qwen4 PLE target-verify layout in one launch, at any batch.
 
 ``_prepare_ple_batch`` builds a target-verify PLE layout from about 20 one-CTA torch ops
@@ -15,11 +15,11 @@ column ``t``:
 
 * ``lengths[i]`` = ``extend_seq_lens[i]`` (int64) when the batch carries them, else ``W``;
 * ``req_indices[i*W+t]`` = ``i``, ``token_offsets[i*W+t]`` = ``t``,
-  ``valid_tokens[i*W+t]`` = ``t < lengths[i]``;
-* ``state_indices[i]`` = ``mamba_map[req_pool_indices[i]]`` (int64), or with a state id
-  space ``v2p[mamba_map[req_pool_indices[i]]]`` (int32, its physical slot), when
-  ``lengths[i] != 0`` and any of the request's ``out_cache_loc`` is non-zero, else 0 (the
-  state pools' reserved dummy slot);
+  ``valid_tokens[i*W+t]`` = ``t < lengths[i]`` and the row is live;
+* ``state_indices[i]`` is the forward's resolved slot, clamped to zero and masked by
+  a nonzero length and, when supplied, any nonzero ``out_cache_loc`` in the row;
+* ``valid_rows[i]`` records that mask. With stable rows, ``intermediate_state_indices``
+  maps live rows to ``req_pool_indices`` and padding to the reserved dummy row zero;
 * ``ngram_context[i]`` = ``history[state_indices[i]]`` (``C`` columns) followed by the ``W``
   tokens, each token replaced by EOS where ``valid_tokens`` is false;
 * ``contexts[i*W+t]`` = ``ngram_context[i, t : t + C + 1]`` (``unfold(1, C + 1, 1)``).
@@ -46,6 +46,8 @@ class VerifyPLELayout(NamedTuple):
     token_offsets: torch.Tensor
     valid_tokens: torch.Tensor
     state_indices: torch.Tensor
+    valid_rows: torch.Tensor
+    intermediate_state_indices: torch.Tensor | None
     ngram_context: torch.Tensor
     contexts: torch.Tensor
 
@@ -56,14 +58,15 @@ def _qwen4_ple_verify_prepare(
     Lengths,
     Requests,
     Locations,
-    SlotMap,
-    SlotV2P,
+    Slots,
     History,
     OutLengths,
     OutRequests,
     OutOffsets,
     OutValid,
     OutSlots,
+    OutValidRows,
+    OutIntermediateSlots,
     OutContext,
     OutContexts,
     EOS: tl.constexpr,
@@ -72,7 +75,7 @@ def _qwen4_ple_verify_prepare(
     BLOCK: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     HAS_LOCATIONS: tl.constexpr,
-    HAS_V2P: tl.constexpr,
+    STABLE_ROWS: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
@@ -85,19 +88,19 @@ def _qwen4_ple_verify_prepare(
     tl.store(OutLengths + i, length)
     tl.store(OutRequests + p, tl.zeros((BLOCK,), tl.int64) + i, in_row)
     tl.store(OutOffsets + p, col.to(tl.int64), in_row)
-    valid = col.to(tl.int64) < length
-    tl.store(OutValid + p, valid, in_row)
-
-    live = length != 0
+    slot = tl.maximum(tl.load(Slots + i).to(tl.int64), 0)
+    live = (length != 0) & (slot != 0)
     if HAS_LOCATIONS:
         loc = tl.load(Locations + p, in_row, other=0)
         live = live & (tl.sum((loc != 0).to(tl.int32), 0) != 0)
-    req = tl.load(Requests + i).to(tl.int64)
-    slot = tl.load(SlotMap + req).to(tl.int64)
-    if HAS_V2P:
-        slot = tl.load(SlotV2P + slot).to(tl.int64)
     slot = tl.where(live, slot, 0)
     tl.store(OutSlots + i, slot)
+    tl.store(OutValidRows + i, live)
+    if STABLE_ROWS:
+        req = tl.load(Requests + i)
+        tl.store(OutIntermediateSlots + i, tl.where(live, req, 0))
+    valid = (col.to(tl.int64) < length) & live
+    tl.store(OutValid + p, valid, in_row)
 
     # ngram_context[i] = [history[slot, :C], padded tokens]
     token = tl.load(Tokens + p, in_row, other=0)
@@ -117,13 +120,13 @@ def _qwen4_ple_verify_prepare(
     tj = j - C
     hist_val = tl.load(History + slot * C + j, from_history, other=0)
     tok_val = tl.load(Tokens + i * W + tj, from_tokens, other=0)
-    tok_val = tl.where(tj.to(tl.int64) < length, tok_val, EOS)
+    tok_val = tl.where((tj.to(tl.int64) < length) & live, tok_val, EOS)
     value = tl.where(j < C, hist_val, tok_val)
     tl.store(OutContexts + p[:, None] * (C + 1) + k[None, :], value, use)
 
 
 def can_prepare(
-    tokens, lengths, requests, locations, slot_map, slot_v2p, history, width, ngram_size
+    tokens, lengths, requests, locations, slots, history, width, ngram_size
 ):
     n = requests.numel()
     return (
@@ -151,16 +154,9 @@ def can_prepare(
             locations is None
             or (locations.numel() == tokens.numel() and locations.is_contiguous())
         )
-        and slot_map.dtype in (torch.int32, torch.int64)
-        and slot_map.is_contiguous()
-        and (
-            slot_v2p is None
-            or (
-                slot_v2p.ndim == 1
-                and slot_v2p.dtype in (torch.int32, torch.int64)
-                and slot_v2p.is_contiguous()
-            )
-        )
+        and slots.shape == (n,)
+        and slots.dtype in (torch.int32, torch.int64)
+        and slots.is_contiguous()
         and history is not None
         and history.dtype == torch.int64
         and history.ndim == 2
@@ -168,8 +164,7 @@ def can_prepare(
         and history.is_contiguous()
         and all(
             t.device == tokens.device
-            for t in (requests, slot_map, history)
-            + ((slot_v2p,) if slot_v2p is not None else ())
+            for t in (requests, slots, history)
             + ((lengths,) if lengths is not None else ())
             + ((locations,) if locations is not None else ())
         )
@@ -177,11 +172,20 @@ def can_prepare(
 
 
 def prepare_verify_layout(
-    tokens, lengths, requests, locations, slot_map, slot_v2p, history, width, eos
+    tokens,
+    lengths,
+    requests,
+    locations,
+    slots,
+    history,
+    width,
+    eos,
+    *,
+    stable_rows=False,
 ):
     """Caller checked ``can_prepare``; ``tokens`` are the ``n * width`` processed tokens,
-    ``locations`` (or None) their ``out_cache_loc`` and ``slot_v2p`` (or None) the state
-    id space's virtual-to-physical slot table."""
+    ``locations`` (or None) their ``out_cache_loc`` and ``slots`` the forward's resolved
+    working slots. Stable rows use request indices for verify state write-back."""
     global _logged
     device = tokens.device
     n = requests.numel()
@@ -192,11 +196,9 @@ def prepare_verify_layout(
         torch.empty((processed,), dtype=torch.int64, device=device),
         torch.empty((processed,), dtype=torch.int64, device=device),
         torch.empty((processed,), dtype=torch.bool, device=device),
-        torch.empty(
-            (n,),
-            dtype=torch.int64 if slot_v2p is None else torch.int32,
-            device=device,
-        ),
+        torch.empty((n,), dtype=torch.int64, device=device),
+        torch.empty((n,), dtype=torch.bool, device=device),
+        torch.empty((n,), dtype=torch.int32, device=device) if stable_rows else None,
         torch.empty((n, ctx + width), dtype=torch.int64, device=device),
         torch.empty((processed, ctx + 1), dtype=torch.int64, device=device),
     )
@@ -205,8 +207,7 @@ def prepare_verify_layout(
         lengths if lengths is not None else requests,
         requests,
         locations if locations is not None else tokens,
-        slot_map,
-        slot_v2p if slot_v2p is not None else slot_map,
+        slots,
         history,
         *out,
         EOS=int(eos),
@@ -215,7 +216,7 @@ def prepare_verify_layout(
         BLOCK=max(4, triton.next_power_of_2(max(int(width), int(ctx) + 1))),
         HAS_LENGTHS=lengths is not None,
         HAS_LOCATIONS=locations is not None,
-        HAS_V2P=slot_v2p is not None,
+        STABLE_ROWS=stable_rows,
         num_warps=1,
     )
     if not _logged:

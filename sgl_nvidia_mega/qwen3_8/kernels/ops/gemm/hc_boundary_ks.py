@@ -19,7 +19,6 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
-from sglang.kernels.jit.utils import cuda_stubs_dir
 
 from sgl_nvidia_mega.qwen3_8._jit import cache_once, is_arch_support_pdl, load_jit
 
@@ -91,7 +90,6 @@ def _jit_module() -> Module:
         str(pdl),
         cuda_files=[_source_path()],
         cuda_wrappers=wrappers,
-        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
     )
 
 
@@ -226,6 +224,5 @@ def hc_boundary_ks(
 
 
 SGLANG_READS = {
-    "kernels/jit/utils/__init__.py": ("cuda_stubs_dir",),
     "kernels/jit/utils/compile/cache.py": ("cache_root",),
 }

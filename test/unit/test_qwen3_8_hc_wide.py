@@ -74,9 +74,9 @@ class _HC:
             )
         self.mix_calls, self.combine_calls = [], []
 
-    def mix(self, hyper_input, normalized_input=None):
-        self.mix_calls.append((hyper_input, normalized_input))
-        return "stock mixed", (hyper_input, normalized_input, None)
+    def mix(self, hyper_input, prepared_norm=None):
+        self.mix_calls.append((hyper_input, prepared_norm))
+        return "stock mixed", (hyper_input, prepared_norm, None)
 
     def combine(self, block_output, residuals):
         self.combine_calls.append((block_output, residuals))

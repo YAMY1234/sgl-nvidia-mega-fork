@@ -84,6 +84,9 @@ _LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 _ALIAS_LOGGED = [False]
 
 SGLANG_READS = {
+    "srt/layers/attention/qsa/tp_shard.py": (
+        "indexer_slice", "num_kv_groups", "attention_splits",
+    ),
     "srt/models/qwen4_exp.py": (
         "Qwen4ExpAttentionDecoderLayer",
         "_shards_rows_over_cp",
@@ -131,6 +134,9 @@ SGLANG_READS = {
         "_qsa_prefill_row_chunk_size",
         "select_prefill_tokens",
         "project_qk",
+        "query_slice",
+        "_exchange_prefill_blocks",
+        "select_prefill_tokens(defer_expansion)",
         "update_key_state_and_compress",
         "_pending_ring_slots",
         "layer_id",
@@ -147,6 +153,8 @@ SGLANG_READS = {
         "compress_member_rows",
         "token_to_kv_pool",
         "get_prefill_mqa_inputs",
+        "prefill_tp_layout",
+        "query_sequence_ids",
         "prefill_max_row_keys",
         "is_cuda_graph",
         "req_pool_indices",
@@ -166,7 +174,9 @@ SGLANG_READS = {
         "req_to_token_pool",
         "req_to_token",
         "compress_ratio",
-        "max_context_len",
+        "forward_metadata",
+        "qsa_profile",
+        "forward_extend",
         "_pad_extend_output",
         "should_capture_mtp_sparse_indices",
         "capture_mtp_sparse_indices",
@@ -175,6 +185,7 @@ SGLANG_READS = {
     ),
     "srt/layers/attention/base_attn_backend.py": ("kv_layers",),
     "srt/mem_cache/qsa_kv_pool.py": ("qsa_compressed_page_size",),
+    "srt/mem_cache/kv/requests.py": ("row_width",),
     "srt/mem_cache/kv/router.py": ("layer", "store", "read", "key", "value"),
     "srt/layers/attention/graph_utils.py": ("padded_extend_real_tokens",),
     "srt/layers/cp/utils.py": ("is_cp_active",),
@@ -209,16 +220,10 @@ SGLANG_MIRRORS = {
         "191b6d63a9473398",
         "7d985b797c7ae63c",
     ),
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "a9ac6848a4d7811c",
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": (
-        "af28f4f745595f4c",
-        "6913442aad3c8aec",
-    ),
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "7e0f72c269f0b3bc",
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": "feab8e32a1d869b2",
     "srt/layers/radix_attention.py:RadixAttention.forward": "5973e131d911edc8",
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": (
-        "529e03bea0a3823c",
-        "183a40a1aae22091",
-    ),
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "7573fd747d4d3016",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",
         "1fce533c92103213",
@@ -594,12 +599,14 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
         state_slots = ix._pending_ring_slots(
             md, logical_positions, md.compress_member_rows is not None
         )
+    layout = md.prefill_tp_layout
     q, token_k, state_stored = ix.project_qk(
         hidden_states,
         positions,
         pool=md.token_to_kv_pool,
-        cache_loc=state_slots,
+        cache_loc=state_slots if layout is None else None,
         q_heads_padded=None,
+        query_slice=layout.indexer_slice if layout is not None else None,
     )
     ix.update_key_state_and_compress(
         token_k,
@@ -609,14 +616,35 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
         state_slots=state_slots,
         state_stored=state_stored,
     )
+    request_ids = md.get_token_to_batch_idx()
+    query_positions = logical_positions
+    query_sequence_ids = request_ids
+    if layout is not None:
+        query_positions = logical_positions[layout.indexer_slice]
+        query_sequence_ids = request_ids[layout.indexer_slice]
     compressed_keys, row_starts, row_ends, sequence_lengths = md.get_prefill_mqa_inputs(
-        ix.layer_id, logical_positions
+        ix.layer_id, query_positions, query_sequence_ids=query_sequence_ids
     )
-    row_sequence_lengths = sequence_lengths.index_select(
-        0, md.get_token_to_batch_idx().long()
-    )
+    row_sequence_lengths = sequence_lengths.index_select(0, query_sequence_ids.long())
+    if layout is not None:
+        # TP exchanges compressed blocks before expansion; the local selector below
+        # produces expanded token indices, so use SGLang's block selection here.
+        selected = ix.select_prefill_tokens(
+            q,
+            compressed_keys,
+            row_starts,
+            row_ends,
+            query_positions,
+            row_sequence_lengths,
+            max_row_keys=None,
+            defer_expansion=True,
+        )
+        return ix._exchange_prefill_blocks(
+            selected, logical_positions, request_ids, sequence_lengths, layout
+        ), STOCK
     capacity = compressed_capacity(
-        backend.max_context_len, md.token_to_kv_pool.qsa_compressed_page_size
+        backend.req_to_token_pool.row_width,
+        md.token_to_kv_pool.qsa_compressed_page_size,
     )
     return select_prefill(
         options,
@@ -625,7 +653,7 @@ def _indexer_prefill(options, ix, hidden_states, positions, fb, md, backend):
         compressed_keys,
         row_starts,
         row_ends,
-        logical_positions,
+        query_positions,
         row_sequence_lengths,
         md.prefill_max_row_keys(fb.seq_lens_cpu),
         capacity,
@@ -944,6 +972,7 @@ def capture_seeds(options, backend, topk_indices, fb, layer_id, md) -> None:
     ``nonzero``."""
     if (
         not options.host_path
+        or md.prefill_tp_layout is not None
         or topk_indices.shape[0] == 0
         or md.is_cuda_graph
         or fb.forward_mode.is_draft_extend_v2()
@@ -983,9 +1012,20 @@ def attention(options, attn, backend, q, k, v, topk_indices, st):
     # RadixAttention.forward's views
     k = k.view(-1, attn.tp_k_head_num, attn.qk_head_dim)
     v = v.view(-1, attn.tp_v_head_num, attn.v_head_dim)
+    q = q.reshape(-1, attn.tp_q_head_num, attn.head_dim)
+    metadata = backend.forward_metadata
+    layout = (
+        metadata.indexer_metadata.prefill_tp_layout
+        if backend.qsa_profile is not None and metadata is not None
+        else None
+    )
+    if layout is not None and layout.num_kv_groups < len(layout.attention_splits):
+        # This host path exchanges query rows across TP before sparse attention.
+        # SGLang owns that collective; the local kernels below consume full rows.
+        st.ran("qsa", STOCK)
+        return backend.forward_extend(q, k, v, attn, fb, topk_indices=topk_indices)
     # forward_extend: the fused K/V attention serves decode and verify only
     backend.kv_layers.layer(attn.layer_id).store(attn, fb.out_cache_loc, k, v)
-    q = q.reshape(-1, attn.tp_q_head_num, attn.head_dim)
     num_output_rows = q.shape[0]
     num_valid_rows = topk_indices.shape[0]
     if num_valid_rows > num_output_rows:

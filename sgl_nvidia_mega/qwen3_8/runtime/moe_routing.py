@@ -144,7 +144,10 @@ SGLANG_MIRRORS = {
         "9cf153ccc3beee6f",
         "0dfa54f6aadafdb9",
     ),
-    "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": "1dc4978c61c40ba6",
+    "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": (
+        "1dc4978c61c40ba6",
+        "42c4bf5a25d06447",
+    ),
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the

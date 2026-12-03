@@ -83,6 +83,11 @@ def test_the_documented_setup_is_accepted():
     assert _refusal() == ""
 
 
+@pytest.mark.parametrize("tp_size,nnodes", [(4, 1), (8, 2)])
+def test_sm100_is_accepted(tp_size, nnodes):
+    assert _refusal(isa="sm_100", tp_size=tp_size, nnodes=nnodes) == ""
+
+
 def test_tp4_on_one_tray_is_accepted():
     assert _refusal(tp_size=4, nnodes=1) == ""
 
@@ -123,7 +128,7 @@ BREAKABLE = with_phase(
     [
         (dict(tp_size=1, nnodes=1), "tp_size 1"),
         (dict(pp_size=2), "pipeline parallelism is in use"),
-        (dict(enable_dp_attention=True, dp_size=4), "DP attention requires DEP8"),
+        (dict(attn_dp_size=4), "DP attention requires DEP8"),
         (dict(kv_cache_dtype="auto"), "kv_cache_dtype 'auto'"),
         (dict(speculative_algorithm=None), "speculative_algorithm None"),
         (dict(speculative_eagle_topk=4), "speculative_eagle_topk 4"),
@@ -142,7 +147,7 @@ BREAKABLE = with_phase(
         (dict(text=dict(num_experts=256)), "config.text_config.num_experts 256"),
         (dict(text=dict(hidden_size=5120)), "config.text_config.hidden_size 5120"),
         (dict(dtype="float16"), "dtype 'float16'"),
-        (dict(isa="sm_100"), "not sm_100"),
+        (dict(isa="sm_90"), "not sm_90"),
     ],
 )
 def test_each_refusal_names_its_reason(kw, want):
@@ -690,8 +695,7 @@ def test_dep8_accepts_the_recipe_stock_moe_and_dp_lm_head(a2a):
     assert (
         _refusal(
             disaggregation_mode="decode",
-            enable_dp_attention=True,
-            dp_size=8,
+            attn_dp_size=8,
             ep_size=8,
             enable_dp_lm_head=True,
             moe_runner_backend="flashinfer_cutedsl",

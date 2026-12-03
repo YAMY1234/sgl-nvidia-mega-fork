@@ -101,7 +101,7 @@ def _conv_decline_reason(
     lens = [int(n) for n in extend_seq_lens_cpu]
     if len(lens) != num_seqs or sum(lens) != tokens or min(lens, default=0) < 0:
         return "host extend lengths disagree with the pass"
-    if batch.row_width != max(lens, default=0):
+    if batch.tokens_per_seq != max(lens, default=0):
         return "row width is not the longest host length"
     if tokens * channels >= _INT32_MAX * 4:
         return "pass too large"
@@ -139,7 +139,7 @@ def conv_engages(
             tokens,
         )
         return False
-    if not native_depthwise(num_seqs, channels, state_len + batch.row_width):
+    if not native_depthwise(num_seqs, channels, state_len + batch.tokens_per_seq):
         if not cudnn_shapes:
             STATS["conv_stock_cudnn_shape"] += 1
             _note_once(
@@ -148,10 +148,13 @@ def conv_engages(
                 "cuDNN (seqs=%d tokens=%d longest=%d); later such passes are counted only",
                 num_seqs,
                 tokens,
-                batch.row_width,
+                batch.tokens_per_seq,
             )
             return False
-        if num_seqs > _CUDNN_SHAPES_MAX_SEQS or batch.row_width > _CUDNN_SHAPES_MAX_ROW:
+        if (
+            num_seqs > _CUDNN_SHAPES_MAX_SEQS
+            or batch.tokens_per_seq > _CUDNN_SHAPES_MAX_ROW
+        ):
             STATS["conv_stock_cudnn_shape"] += 1
             _note_once(
                 "conv-cudnn-outside",
@@ -160,7 +163,7 @@ def conv_engages(
                 "seqs <= %d, longest <= %d); later such passes are counted only",
                 num_seqs,
                 tokens,
-                batch.row_width,
+                batch.tokens_per_seq,
                 _CUDNN_SHAPES_MAX_SEQS,
                 _CUDNN_SHAPES_MAX_ROW,
             )
@@ -174,8 +177,8 @@ def conv_engages(
             "are counted only",
             num_seqs,
             tokens,
-            batch.row_width,
-            num_seqs * (3 * batch.row_width + state_len) * channels * 2 / 2**30,
+            batch.tokens_per_seq,
+            num_seqs * (3 * batch.tokens_per_seq + state_len) * channels * 2 / 2**30,
         )
     STATS["conv_fused"] += 1
     _note_once(
@@ -184,8 +187,8 @@ def conv_engages(
         "seqs=%d tokens=%d longest=%d (stock would run %d padded columns)",
         num_seqs,
         tokens,
-        batch.row_width,
-        num_seqs * (state_len + batch.row_width),
+        batch.tokens_per_seq,
+        num_seqs * (state_len + batch.tokens_per_seq),
     )
     return True
 

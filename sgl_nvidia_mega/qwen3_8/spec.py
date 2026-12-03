@@ -70,7 +70,7 @@ SPEC = MegakernelSpec(
     numerics=_NUMERICS,
     max_rows=runtime.MAX_ROWS,
     build=runtime.build,
-    api_version=2,
+    api_version=4,
     model_disable_reasons=runtime.model_reasons,
     config_disable_reasons=runtime.config_reasons,
     **_TARGET_BINDING,
@@ -85,7 +85,7 @@ DRAFT_SPEC = MegakernelSpec(
     numerics=_NUMERICS,
     max_rows=runtime.MAX_ROWS,
     build=runtime.build,
-    api_version=2,
+    api_version=4,
     model_disable_reasons=runtime.model_reasons,
     **_PREFILL_GRAPH,
 )

@@ -42,10 +42,8 @@ state by state slot (and the verify intermediate windows, the track slots), the 
 table, the request pool's window cache.
 
 Numerics against SGLang main: ``verify_layout`` writes the torch branch's tensors bit
-for bit, with one exception noted by the source rule: its state slot is the request
-table's slot through the state id space (int32 under a virtual id space), which main's
-torch branch reads from the attention metadata's resolved slots as int64; the values
-agree where those slots are that table's translation (SGLang's ``_forward_metadata``).
+for bit, including forward-resolved state slots, valid-row masks and stable request
+rows for N-gram and short-conv intermediate state.
 ``gather_rows``, ``gate_post`` (self-tested bitwise over every BF16 gate input),
 ``verify_conv``, ``extend_conv`` (passes stock runs on the native depthwise kernel) and
 ``chunked`` are bitwise to the stock code (the source's claims); ``extend_conv_cudnn``
@@ -129,15 +127,9 @@ SGLANG_READS = {
         "context",
     ),
     "srt/mem_cache/kv/router.py": ("part_view", "wait_for_part", "read"),
-    "srt/mem_cache/kv/requests.py": (
-        "RequestTable",
-        "req_index_to_mamba_index_mapping",
-        "state_sub_pool",
-    ),
-    "srt/mem_cache/memory_pool.py": ("HybridReqToTokenPool",),
-    "srt/mem_cache/kv/alloc/id_space.py": ("write", "read_v2p"),
-    "srt/mem_cache/kv/alloc/runner_ids.py": ("state_ids",),
-    "srt/layers/attention/base_attn_backend.py": ("runner_ids",),
+    "srt/layers/attention/hybrid_attn_backend.py": ("forward_state_slots",),
+    "srt/layers/attention/mamba/mamba2_metadata.py": ("working",),
+    "srt/layers/attention/linear/utils.py": ("pp_spec_stable_rows_enabled",),
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
         "get_req_to_token_pool",
@@ -179,18 +171,11 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:_prepare_ple_batch": "a477dd61a4b46b4c",
+    "srt/models/qwen4_exp.py:_prepare_ple_batch": "3dba351d882d47bc",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._add_ple_embedding": "5e9187867c87d802",
     # Before and after sglang#43048, whose sequence-parallel branch config_reasons refuses
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": (
-        "2b3ec67e3c1f2f25",
-        "3792aab7c6f1d424",
-        "7b8e220c9a6ecba6",
-    ),
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer._short_conv": (
-        "118efb0441706a59",
-        "251bd1e8f255871d",
-    ),
+    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "29188f42635321ee",
+    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer._short_conv": "cfab796bac9d7505",
     "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.start_prefetch": "439fc52bdbea4660",
     "srt/models/qwen4_exp.py:Qwen4ExpNGramEmbedding.forward": "655a10aade52c518",
     "srt/models/qwen4_exp.py:Qwen4ExpNGramEmbedding._embed_ngram_ids": "6d557fdc52f6d0a9",
@@ -199,8 +184,9 @@ SGLANG_MIRRORS = {
     "srt/models/qwen4_exp.py:Qwen4ExpPinnedHostEmbedding.gather": (
         "d1b3188e18e1980e",
         "326ba34843d749f7",
+        "d3b5355e9f11b512",
     ),
-    "kernels/ops/mamba/qwen4_short_conv.py:fused_qwen4_verify_conv": "4b2ed8834a5a5d0d",
+    "kernels/ops/mamba/qwen4_short_conv.py:fused_qwen4_verify_conv": "9efdf656b60253ae",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
@@ -375,9 +361,8 @@ def prepare_verify(input_ids, fb, ngram_size, ngram_eos_token_id):
     ``_try_prepare_ple_verify_batched``), or None (nothing launched, nothing written)
     outside its contract or wherever ``_prepare_ple_batch`` would refuse the batch; the
     caller then runs ``_prepare_ple_batch``."""
+    from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
     from sglang.srt.layers.cp.utils import is_cp_active
-    from sglang.srt.mem_cache.kv.requests import RequestTable
-    from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART
     from sglang.srt.model_executor.forward_context import (
         get_attn_backend,
@@ -431,13 +416,10 @@ def prepare_verify(input_ids, fb, ngram_size, ngram_eos_token_id):
     pool = get_req_to_token_pool()
     router = get_token_to_kv_pool().layer_router
     view = router.part_view(NGRAM_PART)
-    if type(pool) not in (HybridReqToTokenPool, RequestTable) or view is None:
+    if view is None:
         return None
-    # The state id space's write is a gather through read_v2p (or the identity).
-    space = get_attn_backend().runner_ids.state_ids(pool.state_sub_pool)
-    slot_v2p = None if space.write is None else space.read_v2p
-    if space.write is not None and slot_v2p is None:
-        return None
+    # The forward owns these slots; a request-table row may already be reused.
+    slots = get_attn_backend().forward_state_slots(count, None).working
     requests = fb.req_pool_indices[:count]
     lengths = fb.extend_seq_lens
     if lengths is not None:
@@ -451,8 +433,7 @@ def prepare_verify(input_ids, fb, ngram_size, ngram_eos_token_id):
         lengths,
         requests,
         locations,
-        pool.req_index_to_mamba_index_mapping,
-        slot_v2p,
+        slots,
         history,
         width,
         ngram_size,
@@ -466,11 +447,11 @@ def prepare_verify(input_ids, fb, ngram_size, ngram_eos_token_id):
         lengths,
         requests,
         locations,
-        pool.req_index_to_mamba_index_mapping,
-        slot_v2p,
+        slots,
         history,
         width,
         ngram_eos_token_id,
+        stable_rows=pp_spec_stable_rows_enabled(),
     )
     batch = _PLEBatch(
         mode=mode,
@@ -478,7 +459,8 @@ def prepare_verify(input_ids, fb, ngram_size, ngram_eos_token_id):
         physical_tokens=physical_tokens,
         processed_tokens=processed_tokens,
         lengths=layout.lengths,
-        row_width=width,
+        valid_rows=layout.valid_rows,
+        tokens_per_seq=width,
         req_indices=layout.req_indices,
         token_offsets=layout.token_offsets,
         valid_tokens=layout.valid_tokens,
@@ -487,6 +469,7 @@ def prepare_verify(input_ids, fb, ngram_size, ngram_eos_token_id):
         query_start_loc=None,
         ngram_context=layout.ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
+        intermediate_state_indices=layout.intermediate_state_indices,
     )
     # compute_ngram_ids' unfold + index for this batch, already written by the kernel.
     pool.ple_window_cache = (batch, layout.contexts, None)
@@ -769,12 +752,16 @@ def forward(options, ple, hidden_states, fb, batch, st):
             part.view.layer_cache(part.view_layer_id),
             batch.state_indices,
             batch.valid_tokens,
-            batch.row_width,
+            batch.tokens_per_seq,
             ple.short_conv_dilation,
             part.view.layer_intermediate_cache(part.view_layer_id),
         )
         if can_fuse_qwen4_verify_conv(*conv_args):
-            output = fused_qwen4_verify_conv(*conv_args, one_kernel=options.verify_conv)
+            output = fused_qwen4_verify_conv(
+                *conv_args,
+                one_kernel=options.verify_conv,
+                intermediate_state_indices=batch.intermediate_state_indices,
+            )
             st.ran("ple.conv", "verify_conv" if options.verify_conv else STOCK)
             return _pad_token_rows(output, batch.physical_tokens)
     conv_output = short_conv(options, ple, gated_value_normed, fb, batch, st)
@@ -863,14 +850,14 @@ def short_conv(options, ple, x, fb, batch, st):
     conv_lengths = fb.extend_seq_lens_cpu if conv_chunk_size > 0 else None
     chunked = (
         conv_chunk_size > 0
-        and batch.row_width > conv_chunk_size
+        and batch.tokens_per_seq > conv_chunk_size
         and x.dtype == torch.bfloat16
         and batch.mode.is_extend_without_speculative()
         # A fully captured graph must not bake in host request boundaries.
         and (not get_is_capture_mode() or is_in_breakable_cuda_graph())
         and conv_lengths is not None
         and len(conv_lengths) == batch.lengths.shape[0]
-        and all(0 <= length <= batch.row_width for length in conv_lengths)
+        and all(0 <= length <= batch.tokens_per_seq for length in conv_lengths)
         and sum(conv_lengths) == x.shape[0]
     )
     if not chunked:
@@ -883,7 +870,7 @@ def short_conv(options, ple, x, fb, batch, st):
     # _short_conv's padded path (not a target verify) with the chunked conv
     state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
     padded_seq = x.new_zeros(
-        (batch.lengths.shape[0], batch.row_width, ple.conv_channels)
+        (batch.lengths.shape[0], batch.tokens_per_seq, ple.conv_channels)
     )
     padded_seq[batch.req_indices, batch.token_offsets] = x
     conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)

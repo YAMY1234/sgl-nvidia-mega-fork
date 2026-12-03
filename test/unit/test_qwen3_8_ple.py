@@ -7,9 +7,12 @@ and no model weights are needed."""
 
 import dataclasses
 import enum
+import os
+import subprocess
 import sys
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -59,7 +62,8 @@ class _PLEBatch:  # every field of SGLang main's _PLEBatch, none defaulted
     physical_tokens: int
     processed_tokens: int
     lengths: Any
-    row_width: int
+    valid_rows: Any
+    tokens_per_seq: int
     req_indices: Any
     token_offsets: Any
     valid_tokens: Any
@@ -67,6 +71,7 @@ class _PLEBatch:  # every field of SGLang main's _PLEBatch, none defaulted
     query_start_loc: Any
     ngram_context: Any
     ngram_eos_token_id: Any
+    intermediate_state_indices: Any
 
 
 class _HostTable:  # the fake Qwen4ExpPinnedHostEmbedding
@@ -108,7 +113,8 @@ def _install(test):
         calls=calls,
         router=router,
         pool=_HybridPool(),
-        space=SimpleNamespace(write=None, read_v2p=None),
+        slots=torch.tensor([3, 1, 0]),
+        stable_rows=False,
         breakable=False,
         capture=False,
         cp=False,
@@ -120,7 +126,9 @@ def _install(test):
         verify_fuse=False,
     )
     backend = SimpleNamespace(
-        runner_ids=SimpleNamespace(state_ids=lambda sub_pool: _STATE["space"])
+        forward_state_slots=lambda n, track: SimpleNamespace(
+            working=_STATE["slots"][:n]
+        )
     )
 
     def stock_prepare(**kw):
@@ -155,6 +163,9 @@ def _install(test):
             is_in_breakable_cuda_graph=lambda: _STATE["breakable"]
         ),
         "sglang.srt.layers.cp.utils": dict(is_cp_active=lambda fb: _STATE["cp_active"]),
+        "sglang.srt.layers.attention.linear.utils": dict(
+            pp_spec_stable_rows_enabled=lambda: _STATE["stable_rows"]
+        ),
         "sglang.srt.mem_cache.kv.requests": dict(RequestTable=_RequestTable),
         "sglang.srt.mem_cache.memory_pool": dict(HybridReqToTokenPool=_HybridPool),
         "sglang.srt.runtime_context": dict(
@@ -277,8 +288,8 @@ class TestPrepare(unittest.TestCase):
         self.layouts = []
         self.checked = []
 
-    def layout(self, *args):
-        tokens, lengths, requests, locations, mapping, v2p, history, width, eos = args
+    def layout(self, *args, stable_rows=False):
+        tokens, lengths, requests, locations, slots, history, width, eos = args
         self.layouts.append(args)
         _STATE["calls"].append("layout")
         n, rows = requests.numel(), tokens.numel()
@@ -287,7 +298,9 @@ class TestPrepare(unittest.TestCase):
             torch.arange(rows) // width,
             torch.arange(rows) % width,
             torch.ones(rows, dtype=torch.bool),
-            torch.zeros(n, dtype=torch.int64),
+            slots.clamp(min=0).long(),
+            slots > 0,
+            torch.where(slots > 0, requests, 0).int() if stable_rows else None,
             torch.zeros(n, 2 + width, dtype=torch.int64),
             torch.zeros(rows, 3, dtype=torch.int64),
         )
@@ -319,29 +332,38 @@ class TestPrepare(unittest.TestCase):
         self.assertEqual(ran, [("ple.prepare", "verify_layout")])
         self.assertIsInstance(batch, _PLEBatch)
         self.assertIsNone(batch.query_start_loc)
-        self.assertEqual((batch.row_width, batch.physical_tokens), (4, 12))
+        self.assertEqual((batch.tokens_per_seq, batch.physical_tokens), (4, 12))
         self.assertFalse(batch.use_decode_fast_path)
         self.assertEqual(batch.ngram_eos_token_id, 151645)
         self.assertIs(self.pool.ple_window_cache[0], batch)
         self.assertIsNone(self.pool.ple_window_cache[2])
         # the history read waits for the N-gram part, as the torch branch does
         self.assertEqual(_STATE["calls"], [("wait", "ngram"), "layout"])
-        tokens, lengths, requests, locations, mapping, v2p, history, width, ngram = (
+        tokens, lengths, requests, locations, slots, history, width, ngram = (
             self.checked[0]
         )
         self.assertEqual(
             (tokens.numel(), lengths.numel(), requests.numel()), (12, 3, 3)
         )
         self.assertEqual(locations.numel(), 12)
-        self.assertIsNone(v2p)
+        self.assertEqual(slots.data_ptr(), _STATE["slots"].data_ptr())
         self.assertIs(history, self.view.context)
         self.assertEqual((width, ngram), (4, 3))
 
-    def test_virtual_state_ids_pass_their_table(self):
-        table = torch.arange(9, dtype=torch.int32)
-        _STATE["space"] = SimpleNamespace(write=lambda ids: ids, read_v2p=table)
-        self.prepare(_verify_fb())
-        self.assertIs(self.checked[0][5], table)
+    def test_resolved_slots_and_stable_rows(self):
+        # The request table can already belong to another forward.
+        _STATE.update(
+            slots=torch.tensor([7, -1, 2], dtype=torch.int32), stable_rows=True
+        )
+        fb = _verify_fb()
+        batch, _ = self.prepare(fb)
+        self.assertEqual(self.checked[0][4].data_ptr(), _STATE["slots"].data_ptr())
+        self.assertEqual(batch.state_indices.tolist(), [7, 0, 2])
+        self.assertEqual(batch.valid_rows.tolist(), [True, False, True])
+        self.assertEqual(
+            batch.intermediate_state_indices.tolist(),
+            [fb.req_pool_indices[0], 0, fb.req_pool_indices[2]],
+        )
 
     def test_declines_write_nothing(self):
         def tbo(fb):
@@ -366,17 +388,7 @@ class TestPrepare(unittest.TestCase):
             ("pp", lambda fb: _STATE.update(pp=2)),
             ("cp", lambda fb: _STATE.update(cp_active=True)),
             ("width", lambda fb: setattr(fb.spec_info, "draft_token_num", 5)),
-            (
-                "pool",
-                lambda fb: _STATE.update(pool=SimpleNamespace(ple_window_cache=1)),
-            ),
             ("view", lambda fb: _STATE["router"].parts.pop("ngram")),
-            (
-                "v2p",
-                lambda fb: _STATE.update(
-                    space=SimpleNamespace(write=lambda i: i, read_v2p=None)
-                ),
-            ),
         ]
         for name, change in cases:
             self.setUp()
@@ -449,7 +461,9 @@ def _batch(mode=_Mode.EXTEND, lengths=(5, 2), width=None, physical=None, fast=Fa
         physical_tokens=physical or rows,
         processed_tokens=rows,
         lengths=torch.tensor(lengths),
-        row_width=width,
+        valid_rows=torch.tensor(lengths) > 0,
+        intermediate_state_indices=None,
+        tokens_per_seq=width,
         req_indices=req,
         token_offsets=off,
         valid_tokens=torch.tensor([True] * (rows - 1) + [False]),
@@ -608,11 +622,13 @@ class TestForward(unittest.TestCase):
         )
         _STATE["router"].parts["short_conv"] = part
 
-        def verify(*args, one_kernel):
+        def verify(*args, one_kernel, intermediate_state_indices):
+            self.assertIs(intermediate_state_indices, batch.intermediate_state_indices)
             seen.append((args[3], args[6], args[7], one_kernel))
             return args[0] + args[1]
 
         batch = _batch(_Mode.TARGET_VERIFY, lengths=(4, 4), physical=10)
+        batch.intermediate_state_indices = torch.tensor([5, 2], dtype=torch.int32)
         for options, impl in (
             (P.DEFAULT, "verify_conv"),
             (P.HIGH_CONCURRENCY_PLAIN_VERIFY, "stock"),
@@ -666,7 +682,7 @@ def _main_padded_conv(ple, x, batch, conv_state, track):
     """Qwen4ExpPLELayer._short_conv's padded path (not a target verify), SGLang main."""
     state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
     padded_seq = x.new_zeros(
-        (batch.lengths.shape[0], batch.row_width, ple.conv_channels)
+        (batch.lengths.shape[0], batch.tokens_per_seq, ple.conv_channels)
     )
     padded_seq[batch.req_indices, batch.token_offsets] = x
     conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
@@ -929,6 +945,51 @@ class TestGatherAndPrefetch(unittest.TestCase):
 class TestKernelCopies(unittest.TestCase):
     """The copied kernels' host-side pieces that run on CPU."""
 
+    def test_stock_verify_keeps_intermediate_rows(self):
+        _install(self)
+        _STATE["verify_fuse"] = True
+        x = torch.zeros(8, 3)
+        rows = torch.tensor([5, 2], dtype=torch.int32)
+        args = (
+            x,
+            x,
+            torch.zeros(3, 1, 2),
+            torch.zeros(6, 3, 2),
+            torch.tensor([3, 1]),
+            torch.ones(8, dtype=torch.bool),
+            4,
+            2,
+            None,
+        )
+        with mock.patch.object(
+            qwen4_verify_conv, "_stock_verify_conv", return_value=x
+        ) as stock:
+            out = qwen4_verify_conv.fused_qwen4_verify_conv(
+                *args, one_kernel=False, intermediate_state_indices=rows
+            )
+        self.assertIs(out, x)
+        self.assertIs(stock.call_args.kwargs["intermediate_state_indices"], rows)
+        with self.assertRaisesRegex(ValueError, "invalid intermediate"):
+            qwen4_verify_conv.fused_qwen4_verify_conv(
+                *args, intermediate_state_indices=rows[:1]
+            )
+
+    def test_verify_masks_and_intermediate_rows_on_cpu(self):
+        # Import Triton in interpreter mode in its own process; no CUDA build or
+        # changes to the other tests' JIT functions and fake SGLang modules.
+        script = (
+            "import runpy; runpy.run_path("
+            + repr(str(Path(__file__).resolve()))
+            + ')["_check_interpreted_verify"]()'
+        )
+        subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "TRITON_INTERPRET": "1"},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
     def test_gather_rows_check(self):
         for rows in (0, 2, 32, 128):
             self.assertEqual(qwen4_ple_gather.check_rows(rows), rows)
@@ -963,6 +1024,125 @@ class TestKernelCopies(unittest.TestCase):
         self.assertFalse(qwen4_ple_fused.conv_engages(x, batch, [5, 2], **args))
         batch.mode = SimpleNamespace(name="DECODE")
         self.assertFalse(qwen4_ple_fused.conv_engages(x, batch, [5, 2], **args))
+
+
+def _check_interpreted_verify():
+    """Exercise the actual integer layout and window addressing on CPU.
+
+    Zero conv weights isolate state/window addressing from GPU FMA arithmetic;
+    the interpreter's multiply-add substitutes for its unsupported inline asm.
+    """
+    for width in (1, 4, 8):
+        tokens = torch.arange(6 * width)
+        slots = torch.tensor([3, -1, 0, 2, 5, 4], dtype=torch.int32)
+        requests = torch.tensor([5, 2, 8, 3, 9, 7], dtype=torch.int32)
+        history = torch.arange(20).reshape(10, 2)
+        for metadata in (False, True):
+            lengths = (
+                torch.tensor([width, width, width, 0, width, 1]) if metadata else None
+            )
+            locations = torch.ones_like(tokens) if metadata else None
+            if locations is not None:
+                locations[4 * width : 5 * width] = 0
+            for stable in (False, True):
+                got = qwen4_ple_verify_prepare.prepare_verify_layout(
+                    tokens,
+                    lengths,
+                    requests,
+                    locations,
+                    slots,
+                    history,
+                    width,
+                    99,
+                    stable_rows=stable,
+                )
+                lens = lengths if lengths is not None else torch.full((6,), width)
+                live = (lens != 0) & (slots > 0)
+                if locations is not None:
+                    live &= locations.reshape(6, width).ne(0).any(1)
+                resolved = torch.where(live, slots, 0).long()
+                valid = (torch.arange(width)[None, :] < lens[:, None]) & live[:, None]
+                context = torch.cat(
+                    [
+                        history[resolved],
+                        torch.where(valid, tokens.reshape(6, width), 99),
+                    ],
+                    1,
+                )
+                torch.testing.assert_close(got.lengths, lens, rtol=0, atol=0)
+                torch.testing.assert_close(got.state_indices, resolved, rtol=0, atol=0)
+                torch.testing.assert_close(got.valid_rows, live, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    got.valid_tokens, valid.flatten(), rtol=0, atol=0
+                )
+                torch.testing.assert_close(got.ngram_context, context, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    got.contexts, context.unfold(1, 3, 1).reshape(-1, 3), rtol=0, atol=0
+                )
+                if stable:
+                    torch.testing.assert_close(
+                        got.intermediate_state_indices,
+                        torch.where(live, requests, 0),
+                        rtol=0,
+                        atol=0,
+                    )
+                else:
+                    assert got.intermediate_state_indices is None
+
+    qwen4_verify_conv._fma_rn_f32 = lambda a, b, c: a * b + c
+    for channels in (3, 256):
+        for strided in (False, True):
+            for rows in (
+                None,
+                torch.tensor([5, 9, 2, 9, 0, 9], dtype=torch.int32)[::2],
+            ):
+                width, state_len = 4, 2
+                x = (
+                    torch.arange(3 * width * channels)
+                    .reshape(3 * width, channels)
+                    .float()
+                )
+                state = (
+                    torch.arange(8 * channels * state_len)
+                    .reshape(8, channels, state_len)
+                    .float()
+                )
+                valid = torch.tensor(
+                    [True] * 4 + [True, False, False, False] + [False] * 4
+                )
+                slots = torch.tensor([3, 1, 0])
+                cache = torch.full(
+                    (8, width, channels, state_len * (2 if strided else 1)), -7.0
+                )
+                if strided:
+                    cache = cache[..., ::2]
+                expected = cache.clone()
+                conv_input = torch.cat(
+                    [state[slots], x.reshape(3, width, channels).transpose(1, 2)], 2
+                )
+                windows = conv_input.unfold(2, state_len, 1)[
+                    :, :, 1 : width + 1
+                ].permute(0, 2, 1, 3)
+                windows = torch.where(valid.reshape(3, width, 1, 1), windows, 0)
+                expected[torch.arange(3) if rows is None else rows.long()] = windows
+                output = torch.empty_like(x)
+                qwen4_verify_conv._launch_verify_conv_one_kernel(
+                    x,
+                    torch.ones_like(x),
+                    torch.zeros(channels, 1, 2),
+                    state,
+                    slots,
+                    valid,
+                    width,
+                    2,
+                    cache,
+                    output,
+                    rows,
+                )
+                torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    output, valid[:, None].expand_as(x).float(), rtol=0, atol=0
+                )
 
 
 class TestBuild(unittest.TestCase):

@@ -57,7 +57,8 @@ def _cuda(t):
 class _Backend:  # the fake QwenSparseAttnBackend
     def __init__(self, rows=8, heads=1, dim=4, slots=64):
         self.calls = []
-        self.max_context_len = 32768
+        self.forward_metadata = None
+        self.qsa_profile = None
         self.compress_ratio = 4
         self.capture = False
         kv = SimpleNamespace(
@@ -68,7 +69,8 @@ class _Backend:  # the fake QwenSparseAttnBackend
             layer_router=SimpleNamespace(read=lambda layer_id: kv)
         )
         self.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.arange(4 * slots, dtype=torch.int32).view(4, slots)
+            req_to_token=torch.arange(4 * slots, dtype=torch.int32).view(4, slots),
+            row_width=32768,
         )
         backend = self
 
@@ -578,10 +580,11 @@ def _metadata(rows, keys=64, max_row_keys=40, page=16):
         calls=[],
     )
     md.get_token_to_batch_idx = lambda: torch.tensor([0] * 5 + [1] * (rows - 5))
-    md.get_prefill_mqa_inputs = lambda layer_id, logical: (
+    md.prefill_tp_layout = None
+    md.get_prefill_mqa_inputs = lambda layer_id, logical, **kw: (
         torch.zeros(keys, 1, 128, dtype=torch.bfloat16),
-        torch.zeros(rows, dtype=torch.int32),
-        torch.full((rows,), 30, dtype=torch.int32),
+        torch.zeros(logical.numel(), dtype=torch.int32),
+        torch.full((logical.numel(),), 30, dtype=torch.int32),
         torch.tensor([20, 40], dtype=torch.int32),
     )
     md.prefill_max_row_keys = lambda host: md.calls.append(host) or max_row_keys
@@ -601,9 +604,18 @@ def _indexer(heads=4):
         calls=[],
     )
 
-    def project(hidden, positions, pool=None, cache_loc=None, q_heads_padded=None):
+    def project(
+        hidden,
+        positions,
+        pool=None,
+        cache_loc=None,
+        q_heads_padded=None,
+        query_slice=None,
+    ):
         ix.calls.append(("project_qk", hidden.shape[0], q_heads_padded, cache_loc))
         q = torch.zeros(hidden.shape[0], heads, 128, dtype=torch.bfloat16)
+        if query_slice is not None:
+            q = q[query_slice]
         return _cuda(q), "token_k", True
 
     def update(token_k, logical, positions, md, state_slots=None, state_stored=False):
@@ -691,6 +703,44 @@ class TestIndexer(unittest.TestCase):
         out, ran = self.run_indexer(qp.DEFAULT)
         self.assertEqual(ran, [("qsa.indexer", "stock")])
         self.assertEqual(self.ix.calls[-1], ("stock_select", None))
+
+    def test_tp_prefill_exchanges_blocks_before_attention(self):
+        md = _STATE["md"]
+        layout = SimpleNamespace(
+            indexer_slice=slice(0, 4), num_kv_groups=1, attention_splits=(4, 4)
+        )
+        md.prefill_tp_layout = layout
+        self.ix.select_prefill_tokens = mock.Mock(
+            return_value=torch.zeros(4, 512, dtype=torch.int32)
+        )
+        self.ix._exchange_prefill_blocks = mock.Mock(
+            return_value=torch.zeros(4, 2051, dtype=torch.int32)
+        )
+        out, ran = self.run_indexer(qp.DEFAULT)
+        self.assertEqual(ran, [("qsa.indexer", "stock")])
+        args, kw = self.ix.select_prefill_tokens.call_args
+        self.assertEqual(args[0].shape[0], 4)
+        self.assertEqual(args[4].tolist(), self.fb.positions[:4].tolist())
+        self.assertEqual(kw, {"max_row_keys": None, "defer_expansion": True})
+        self.ix._exchange_prefill_blocks.assert_called_once()
+        self.assertEqual(md.calls, [])
+
+        backend = _STATE["backend"]
+        backend.qsa_profile = object()
+        backend.forward_metadata = SimpleNamespace(indexer_metadata=md)
+        expected = torch.ones(8, 1, 256)
+        backend.forward_extend = mock.Mock(return_value=expected)
+        q = torch.zeros_like(expected)
+        st = _St(self.fb)
+        attn = SimpleNamespace(tp_q_head_num=1, tp_k_head_num=1, tp_v_head_num=1,
+                               head_dim=256, qk_head_dim=256, v_head_dim=256)
+        actual = qp.attention(qp.DEFAULT, attn, backend, q.flatten(1), q.flatten(1), q.flatten(1), out, st)
+        self.assertIs(actual, expected)
+        backend.forward_extend.assert_called_once()
+        for tensor in backend.forward_extend.call_args.args[:3]:
+            self.assertEqual(tensor.shape, (8, 1, 256))
+        self.assertEqual(st.ran_ops, [("qsa", "stock")])
+        self.assertEqual(backend.calls, [])
 
     def test_mtp_seed_capture(self):
         backend = _STATE["backend"]

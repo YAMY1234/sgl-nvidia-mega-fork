@@ -930,6 +930,19 @@ class TestGatedMix(_Gemm):
         other = _GatedResidual(lowrank=8)
         self.assertEqual(bp.gated_mix(other, _x(28, k=16)), "sglang")
 
+    def test_fused_hc_prepared_sums_are_not_normalized_rows(self):
+        bp.enable_routes()
+        self.gr._fused_hc_ok = True
+        x = _x(8, k=16)
+        sums = torch.ones(8, 2, dtype=torch.float32)
+        with mock.patch(
+            "sglang.srt.layers.hyperconnection.flydsl_hc_mix_supported",
+            return_value=True,
+        ):
+            self.assertEqual(bp.gated_mix(self.gr, x, prepared_norm=sums), "sglang")
+        self.gr.mix.assert_called_once_with(x, prepared_norm=sums)
+        self.assertEqual(self.routes, [])
+
     def test_routes_in_sglangs_order(self):
         bp.enable_routes()
         compute = mock.Mock(
@@ -943,7 +956,7 @@ class TestGatedMix(_Gemm):
                 self.assertTrue(torch.equal(normed, x * 2))
                 self.assertIsNone(partials)
             self.gr._jit_mix_ok = False
-            bp.gated_mix(self.gr, _x(8, k=16), normalized_input=_x(8, k=16))
+            bp.gated_mix(self.gr, _x(8, k=16), prepared_norm=_x(8, k=16))
         self.assertEqual(
             self.routes, [("splitk", 8), ("splitk", 20), ("pinned", 28), ("fused", 8)]
         )

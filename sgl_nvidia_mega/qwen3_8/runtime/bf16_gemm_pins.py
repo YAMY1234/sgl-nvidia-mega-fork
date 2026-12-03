@@ -103,6 +103,7 @@ SGLANG_READS = {
         "fused_hc_mix",
         "fused_hc_mix_supported",
         "_flydsl_mix_ok",
+        "_fused_hc_ok",
         "_jit_mix_ok",
         "_mix_up_weight_padded",
         "_gate_stream",
@@ -137,14 +138,12 @@ SGLANG_MIRRORS = {
     "srt/layers/logits_processor.py:LogitsProcessor._compute_lm_head": (
         "b4fe8c96270053f7",
         "d6485ed1c8a88abe",
+        "c29d4961b4727ff4",
     ),
-    "srt/layers/hyperconnection.py:GatedResidual.mix": (
-        "48230e9ab57c695a",
-        "e5d2a6aeea6bd078",
-    ),
-    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "9c0349424b16d0af",
-    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "cc60f61162f363c1",
-    "srt/models/qwen4_exp.py:_MixStreams.__call__": "e7c5d6730d8ec20b",
+    "srt/layers/hyperconnection.py:GatedResidual.mix": "0c29cc57ab308f11",
+    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "c7b8a9994049394f",
+    "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "72f0a0d8ae06d42a",
+    "srt/models/qwen4_exp.py:_MixStreams.__call__": "ce8ab88fd77307b5",
 }
 
 FILE_ENV = "SGLANG_BF16_GEMM_PIN_FILE"
@@ -621,8 +620,8 @@ def _mix_gemms_pinned(gr) -> bool:
     return has_shape(lowrank, width) or has_shape(width, lowrank)
 
 
-def gated_mix(gr, hyper_input: torch.Tensor, normalized_input=None):
-    """``gr.mix(hyper_input, normalized_input=...)`` (an HC read, ``GatedResidual``);
+def gated_mix(gr, hyper_input: torch.Tensor, prepared_norm=None):
+    """``gr.mix(hyper_input, prepared_norm=...)`` (an HC read, ``GatedResidual``);
     with the pins routed and gr's mix shapes in the table, the source's pinned
     _mix_compute where SGLang's mix runs _mix_compute."""
     from sgl_nvidia_mega.qwen3_8.runtime import hc_mix_tuned
@@ -637,20 +636,27 @@ def gated_mix(gr, hyper_input: torch.Tensor, normalized_input=None):
         and hc_mix_tuned.enabled()
     )
     if not (tuned or (_routed and _mix_gemms_pinned(gr))):
-        return gr.mix(hyper_input, normalized_input=normalized_input)
+        return gr.mix(hyper_input, prepared_norm=prepared_norm)
     from sglang.srt.layers.hyperconnection import (
         flydsl_hc_mix_supported,
         fused_hc_mix,
         fused_hc_mix_supported,
     )
 
+    if (
+        getattr(gr, "_fused_hc_ok", False)
+        and not torch.compiler.is_compiling()
+        and flydsl_hc_mix_supported(hyper_input, True)
+    ):
+        # This path's prepared norm is FP32 sum-of-squares, not normalized rows.
+        return gr.mix(hyper_input, prepared_norm=prepared_norm)
     assert hyper_input.shape[-1] == gr.hc_count * gr.hidden_size
     if hyper_input.shape[0] == 0:
-        return gr.mix(hyper_input, normalized_input=normalized_input)
-    if normalized_input is not None:
+        return gr.mix(hyper_input, prepared_norm=prepared_norm)
+    if prepared_norm is not None:
         assert gr.config.hc_per_branch_norm
-        assert normalized_input.shape == hyper_input.shape
-        hyper_input_normed = normalized_input
+        assert prepared_norm.shape == hyper_input.shape
+        hyper_input_normed = prepared_norm
     elif gr.config.hc_per_branch_norm:
         hyper_input_normed = gr.hc_norm(hyper_input)
     else:
@@ -681,7 +687,7 @@ def gated_mix(gr, hyper_input: torch.Tensor, normalized_input=None):
             gr.hidden_size,
         ).to(gr.params_dtype)
     elif flydsl_hc_mix_supported(hyper_input_normed, gr._flydsl_mix_ok()):
-        return gr.mix(hyper_input, normalized_input=normalized_input)  # ROCm only
+        return gr.mix(hyper_input, prepared_norm=prepared_norm)  # ROCm only
     elif fused_hc_mix_supported(hyper_input_normed, down, up):
         mixed_input = fused_hc_mix(
             hyper_input_normed, down, up, gr.hc_count, gr.hidden_size
@@ -715,32 +721,30 @@ def attn_mix(layer, residual: torch.Tensor):
         return layer._attn_mix(residual)
     if layer.ple is not None:
         residual = layer._add_ple_embedding(residual)
-    normalized_input = (
+    prepared_norm = (
         layer._hc_norms.attn_input
         if layer._hc_norms is not None and layer.ple is None
         else None
     )
-    return gated_mix(layer.attn_hyper_connection, residual, normalized_input)
+    return gated_mix(layer.attn_hyper_connection, residual, prepared_norm)
 
 
 def ffn_mix(layer, residual: torch.Tensor):
     """``layer._ffn_mix(residual)``, through ``gated_mix`` with the pins routed."""
     if not _routed:
         return layer._ffn_mix(residual)
-    normalized_input = (
-        layer._hc_norms.ffn_input if layer._hc_norms is not None else None
-    )
-    return gated_mix(layer.mlp_hyper_connection, residual, normalized_input)
+    prepared_norm = layer._hc_norms.ffn_input if layer._hc_norms is not None else None
+    return gated_mix(layer.mlp_hyper_connection, residual, prepared_norm)
 
 
 class MixStreams:
     """``_MixStreams`` (the layer stack's terminal read) through ``gated_mix``."""
 
-    def __init__(self, hyper_connection_mixer, normalized_input=None):
+    def __init__(self, hyper_connection_mixer, prepared_norm=None):
         self.hyper_connection_mixer = hyper_connection_mixer
-        self.normalized_input = normalized_input
+        self.prepared_norm = prepared_norm
 
     def __call__(self, hidden_states):
         return gated_mix(
-            self.hyper_connection_mixer, hidden_states, self.normalized_input
+            self.hyper_connection_mixer, hidden_states, self.prepared_norm
         )[0]

@@ -86,7 +86,10 @@ SGLANG_READS = {
 # With BF16 pins on, _router_experts and _shared_experts mirror these
 SGLANG_MIRRORS = {
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_shared_experts": "3b55a78638831ffa",
+    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_shared_experts": (
+        "3b55a78638831ffa",
+        "00d61d159f796c94",
+    ),
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the

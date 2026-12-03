@@ -106,7 +106,7 @@ SGLANG_READS = {
         "group_size",
         "variance_epsilon",
         "_mix_up_weight_padded",
-        "mix(normalized_input)",
+        "mix(prepared_norm)",
         "combine(residuals)",
     ),
     "kernels/ops/gemm/hc_mix_splitk.py": ("permute_pad_up_weight",),

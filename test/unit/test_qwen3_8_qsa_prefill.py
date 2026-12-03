@@ -732,9 +732,17 @@ class TestIndexer(unittest.TestCase):
         backend.forward_extend = mock.Mock(return_value=expected)
         q = torch.zeros_like(expected)
         st = _St(self.fb)
-        attn = SimpleNamespace(tp_q_head_num=1, tp_k_head_num=1, tp_v_head_num=1,
-                               head_dim=256, qk_head_dim=256, v_head_dim=256)
-        actual = qp.attention(qp.DEFAULT, attn, backend, q.flatten(1), q.flatten(1), q.flatten(1), out, st)
+        attn = SimpleNamespace(
+            tp_q_head_num=1,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            head_dim=256,
+            qk_head_dim=256,
+            v_head_dim=256,
+        )
+        actual = qp.attention(
+            qp.DEFAULT, attn, backend, q.flatten(1), q.flatten(1), q.flatten(1), out, st
+        )
         self.assertIs(actual, expected)
         backend.forward_extend.assert_called_once()
         for tensor in backend.forward_extend.call_args.args[:3]:

@@ -85,7 +85,9 @@ _ALIAS_LOGGED = [False]
 
 SGLANG_READS = {
     "srt/layers/attention/qsa/tp_shard.py": (
-        "indexer_slice", "num_kv_groups", "attention_splits",
+        "indexer_slice",
+        "num_kv_groups",
+        "attention_splits",
     ),
     "srt/models/qwen4_exp.py": (
         "Qwen4ExpAttentionDecoderLayer",

@@ -19,6 +19,8 @@ from sgl_nvidia_mega.deepseek_v41.dspark.deferred_draft_kv import (
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext as CommitInjectCtx
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
     StaticVerifyIO,
+)
+from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
     VerifyEpilogue as DsparkVerifyEpilogue,
 )
 
@@ -148,7 +150,9 @@ def test_commits_select_draft_model_config(monkeypatch, operation):
                     commit_ctx=CommitInjectCtx(
                         draft_model=SimpleNamespace(store_verify_commit=commit),
                         block_pos_offsets=torch.arange(STRIDE),
-                        resolve_pool=lambda: injector.draft_model_runner.token_to_kv_pool,
+                        resolve_pool=lambda: (
+                            injector.draft_model_runner.token_to_kv_pool
+                        ),
                         resolve_req_to_token=lambda: None,
                         kv_injector=injector,
                     ),

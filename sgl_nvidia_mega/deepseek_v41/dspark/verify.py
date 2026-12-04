@@ -20,6 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import BuildOutT
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
 )
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
@@ -142,13 +143,14 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         if not folds:
             return committed_engram
         if self._draft_folds_static_commit:
-            self.commit_ctx.draft_model.store_verify_commit(
-                req_pool_indices=io.req_pool_indices,
-                verify_hidden=io.hidden,
-                commit_lens=self.accept_lens_buf[:bs],
-                stride=self.stride,
-                valid=gated_commit_lens > 0,
-            )
+            with draft_model_scope():
+                self.commit_ctx.draft_model.store_verify_commit(
+                    req_pool_indices=io.req_pool_indices,
+                    verify_hidden=io.hidden,
+                    commit_lens=self.accept_lens_buf[:bs],
+                    stride=self.stride,
+                    valid=gated_commit_lens > 0,
+                )
         cache_loc = io.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
@@ -416,10 +418,12 @@ SGLANG_MOVED = {
         "7ef8512f41c9b673",
         "3176c2ef6f463b4c",
         "42a5ee5a28c214d7",
+        "eac38db69c491277",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": (
         "8e1b2852bcbd4db0",
         "1ef953d58e959567",
+        "79684f4ec83752f5",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": (
         "462357ae9ddd1793",
@@ -474,6 +478,7 @@ SGLANG_MOVED_TO = {
 }
 
 SGLANG_READS = {
+    "srt/configs/model_execution.py": ("draft_model_scope",),
     "kernels/ops/embeddings/engram_hash.py": ("engram_commit_history",),
     "kernels/ops/sampling/__init__.py": ("argmax",),
     "kernels/ops/speculative/dspark/dspark_accept.py": (

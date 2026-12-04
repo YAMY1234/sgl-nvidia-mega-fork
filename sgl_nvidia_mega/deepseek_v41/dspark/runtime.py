@@ -61,6 +61,8 @@ SGLANG_MOVED = {
         "9e4450416d90c8c9",
         "e93fad6c7dc0e0e7",
         "e9191c77e31b4fb0",
+        "d67dc06920995115",
+        "3b76c25b66ea03ed",
     ),
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",

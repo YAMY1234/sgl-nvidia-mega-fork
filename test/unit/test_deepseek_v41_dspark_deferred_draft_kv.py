@@ -5,8 +5,10 @@ verify would have, once, and only the rows of the requests the draft carries."""
 
 import os
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 
+import pytest
 import torch
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
@@ -16,6 +18,7 @@ from sgl_nvidia_mega.deepseek_v41.dspark.deferred_draft_kv import (
 )
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext as CommitInjectCtx
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
+    StaticVerifyIO,
     VerifyEpilogue as DsparkVerifyEpilogue,
 )
 
@@ -81,6 +84,93 @@ def _stage(deferred_draft_kv, bs):
         state_slot=None,
     )
     return lens
+
+
+@pytest.mark.parametrize("operation", ["project", "store", "verify"])
+def test_commits_select_draft_model_config(monkeypatch, operation):
+    from sglang.srt.configs.model_execution import (
+        ModelExecutionConfig,
+        ModelRole,
+        model_role_scope,
+    )
+    from sglang.srt.configs.shared_experts import SharedExpertsConfig
+    from sglang.srt.model_executor import runner
+    from sglang.srt.runtime_context import (
+        get_context,
+        get_model,
+        install_model_execution_configs,
+    )
+
+    target = SharedExpertsConfig(num_fused_shared_experts=1)
+    draft = SharedExpertsConfig(num_fused_shared_experts=2)
+    observed = []
+
+    def commit(**kwargs):
+        observed.append(get_model().shared_experts)
+        return [torch.ones(STRIDE, KV_WIDTH)]
+
+    with get_context().override_server_args():
+        install_model_execution_configs(
+            {
+                ModelRole.TARGET: ModelExecutionConfig(shared_experts=target),
+                ModelRole.DRAFT: ModelExecutionConfig(shared_experts=draft),
+            }
+        )
+        with model_role_scope(ModelRole.TARGET):
+            injector = _Injector()
+            deferred = _deferred_draft_kv(injector)
+            if operation == "project":
+                injector.draft_model.project_commit_kv = commit
+                deferred._proj_stream = SimpleNamespace(wait_stream=lambda _: None)
+                deferred._proj_done = SimpleNamespace(record=lambda: None)
+                monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+                monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+                monkeypatch.setattr(runner, "get_is_capture_mode", lambda: True)
+                deferred.logits_pre_hook(
+                    None,
+                    (),
+                    dict(
+                        logits_metadata=SimpleNamespace(
+                            forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+                        ),
+                        aux_hidden_states=torch.ones(STRIDE, HIDDEN),
+                    ),
+                )
+            elif operation == "store":
+                injector.draft_model.store_commit_kv = commit
+                deferred.write()
+            else:
+                epi = DsparkVerifyEpilogue(
+                    max_bs=MAX_BS,
+                    verify_num_draft_tokens=STRIDE,
+                    device="cpu",
+                    tp_sync=SimpleNamespace(enabled=lambda _: False),
+                    commit_ctx=CommitInjectCtx(
+                        draft_model=SimpleNamespace(store_verify_commit=commit),
+                        block_pos_offsets=torch.arange(STRIDE),
+                        resolve_pool=lambda: injector.draft_model_runner.token_to_kv_pool,
+                        resolve_req_to_token=lambda: None,
+                        kv_injector=injector,
+                    ),
+                )
+                epi._draft_folds_static_commit_cache = True
+                epi._folds_static_commit_cache = True
+                io = StaticVerifyIO(
+                    candidates=torch.zeros(1, STRIDE, dtype=torch.int64),
+                    logits=torch.zeros(STRIDE, VOCAB),
+                    hidden=torch.zeros(STRIDE, HIDDEN),
+                    seq_lens=torch.ones(1, dtype=torch.int64),
+                    req_pool_indices=torch.zeros(1, dtype=torch.int64),
+                    out_cache_loc=torch.arange(STRIDE),
+                    positions=torch.arange(STRIDE),
+                )
+                epi.run_static(
+                    io,
+                    accept=lambda *a, **kw: torch.ones(1, dtype=torch.int32),
+                    gate=torch.ones(1, dtype=torch.int32),
+                )
+            assert observed == [draft]
+            assert get_model().shared_experts == target
 
 
 class TestDeferredCommit(CustomTestCase):

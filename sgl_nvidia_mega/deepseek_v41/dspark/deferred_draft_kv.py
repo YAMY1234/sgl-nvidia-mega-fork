@@ -20,6 +20,7 @@ import logging
 from typing import List, Optional
 
 import torch
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
@@ -99,9 +100,10 @@ class DeferredDraftKVStore:
             self._proj_done = torch.cuda.Event()
         self._proj_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._proj_stream), torch.inference_mode():
-            kvs = self._kv_injector.draft_model.project_commit_kv(
-                main_hidden=pack_aux_hidden_states(aux), pool=self._pool()
-            )
+            with draft_model_scope():
+                kvs = self._kv_injector.draft_model.project_commit_kv(
+                    main_hidden=pack_aux_hidden_states(aux), pool=self._pool()
+                )
             if self.kvs is None:
                 assert not _capturing(), "the commit KV buffers are made at a warmup"
                 self.kvs = [kv.new_zeros((self._max_rows, kv.shape[1])) for kv in kvs]
@@ -188,12 +190,13 @@ class DeferredDraftKVStore:
             state_slot=self.state_slot[:n] if self._with_state_slot else None,
         )
         with torch.inference_mode():
-            self._kv_injector.draft_model.store_commit_kv(
-                kvs=[kv[:n] for kv in self.kvs],
-                swa_loc=swa_loc,
-                positions=positions,
-                pool=pool,
-            )
+            with draft_model_scope():
+                self._kv_injector.draft_model.store_commit_kv(
+                    kvs=[kv[:n] for kv in self.kvs],
+                    swa_loc=swa_loc,
+                    positions=positions,
+                    pool=pool,
+                )
         self.commit_lens.zero_()
 
     def _flush(self, reason: str) -> None:
@@ -354,12 +357,18 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.__init__": "5330de47c916754c",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.pending": "b97d935ab23c0739",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore._pool": "c03c0d592187706b",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.logits_pre_hook": "eb932b3ae1d20db2",
+    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.logits_pre_hook": (
+        "eb932b3ae1d20db2",
+        "2251b47468ca08b7",
+    ),
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.join_projection": "74526e9f54d346f9",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.stage": "4e069f30d2a7e49d",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.note_staged": "cf0d01b764195b46",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore._disarm_stale_rows": "c65f6a6f0ae753a3",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.write": "90acc1364e139806",
+    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.write": (
+        "90acc1364e139806",
+        "922f424b4dbd5867",
+    ),
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore._flush": "d79ec1534094f6a1",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.before_draft_forward": "1eebba70907496e0",
     "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.attach_draft": "6439aea732ba5cb9",
@@ -372,6 +381,7 @@ SGLANG_MOVED = {
 }
 
 SGLANG_READS = {
+    "srt/configs/model_execution.py": ("draft_model_scope",),
     "srt/arg_groups/fields/*.py": (
         "attn_dp_enabled",
         "disaggregation_mode",

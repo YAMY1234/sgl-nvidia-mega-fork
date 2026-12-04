@@ -373,6 +373,7 @@ SPEC = MegakernelSpec(
             Feature.SPECULATIVE_DECODING,
             Feature.MULTI_NODE_TP,
             Feature.EXPERT_PARALLEL,
+            Feature.PD_DISAGGREGATION,
         }
     ),
     numerics=NUMERICS,

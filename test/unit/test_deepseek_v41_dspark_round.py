@@ -147,7 +147,8 @@ def test_verify_step_commits_round_data(
     batch.seq_lens, batch.seq_lens_cpu = lens, lens
     batch.spec_info = draft_input
     batch.req_pool_indices = torch.tensor([1, 2])
-    batch.reqs, batch.forward_iter, batch.spec_verify_tier_num_tokens = [], 1, 0
+    batch.reqs = [object(), object()]
+    batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
     batch.sampling_info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
     if path == "region" or simulated_greedy:
         batch.sampling_info.facts = SamplingFacts()
@@ -161,6 +162,17 @@ def test_verify_step_commits_round_data(
             ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
         ]
     events = []
+    pending_ids = [[7, 8], [9]]
+    barrier = Mock(return_value=dict(zip(batch.reqs, pending_ids)))
+    uncommitted = runtime.HostVerifyTree.uncommitted_output_ids
+
+    def uncommitted_output_ids(tree, pending):
+        assert pending == pending_ids
+        return uncommitted(tree, pending)
+
+    monkeypatch.setattr(
+        runtime.HostVerifyTree, "uncommitted_output_ids", uncommitted_output_ids
+    )
     positions = torch.arange(bs * width).reshape(bs, width)
 
     def bind_watermark(info):
@@ -280,7 +292,8 @@ def test_verify_step_commits_round_data(
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
     )
-    result = obj._round(batch, on_publish=None, grammar_barrier=None)
+    result = obj._round(batch, on_publish=None, grammar_barrier=barrier)
+    assert barrier.call_count == int(first_row_only)
     expected_lens = torch.tensor([1, 1] if first_row_only else [2, 1])
     expected_seq = lens + expected_lens
     expected_bonus = torch.tensor([10, 98] if first_row_only else [99, 98])

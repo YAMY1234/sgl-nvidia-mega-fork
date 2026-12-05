@@ -270,6 +270,7 @@ class K31DFlashRuntime:
         pull = binding.pull
         self._target = built
         self._target_tp_rank = get_parallel().tp_rank
+        self._head_valid: dict = {}  # req_pool_idx -> req_generation of its last head-ring fill
         self.device = pull("device")
         self.block_size = pull("block_size")
         self.draft_model = pull("draft_model")
@@ -653,7 +654,9 @@ class K31DFlashRuntime:
             torch.get_device_module(self.device).current_stream()
         )
         block = self._prepare_block(batch, bs=bs)
+        self._fill_head_rows(batch, block, bs)
         selector_sample = self._draft(block, sampling_info, bs=bs, sampled=sampled)
+        self._drop_head_rows(batch, bs)
         verify = (
             self._target_worker.model_runner.sampling_pipeline.bind_verify(
                 batch,
@@ -692,6 +695,45 @@ class K31DFlashRuntime:
         return self._result(
             target_out, out_tokens, commit_lens, bonus, new_seq_lens, aux_done
         )
+
+    def _fill_head_rows(self, batch, block, bs) -> None:
+        """The draft's head-space window cache (draft/serving.py ``draft_head_fill``): MK draft rounds
+        keep each request's ring current; a request whose window SGLang wrote (its prefill, or a
+        req_to_token row reused by a new request: a new req_generation) gets the keys of its block row 0
+        filled before its first MK round."""
+        fill = getattr(self._draft_chain, "draft_head_fill", None)
+        if fill is None:
+            return
+        generation = self._target_worker.model_runner.req_to_token_pool.req_generation
+        indices = batch.req_pool_indices_cpu
+        if indices is None:  # a batch without host indices: read the device copy once
+            indices = batch.req_pool_indices.cpu()
+        stale = []
+        for row, index in enumerate(indices.tolist()):
+            current = int(generation[index])
+            if self._head_valid.get(index) != current:
+                stale.append((row, index, current))
+        if not stale:
+            return
+        rows = torch.tensor([row for row, _, _ in stale], device=block.positions.device)
+        positions = block.positions.view(bs, -1)[rows, 0]
+        reqs = torch.tensor([index for _, index, _ in stale], dtype=torch.int64)
+        # Valid only once every layer's ring was filled (the fill declines before the rings / chain exist).
+        if fill(reqs, positions, batch.seq_lens[rows]):
+            for _, index, current in stale:
+                self._head_valid[index] = current
+
+    def _drop_head_rows(self, batch, bs) -> None:
+        """A draft forward that did not run the head path (a batch size captured without it) left this
+        batch's rings stale: their requests get refilled before their next head-path round."""
+        used = getattr(self._draft_chain, "head_path_used", None)
+        if used is None or used(bs) or not self._head_valid:
+            return
+        indices = batch.req_pool_indices_cpu
+        if indices is None:
+            indices = batch.req_pool_indices.cpu()
+        for index in indices.tolist():
+            self._head_valid.pop(index, None)
 
     def _block_buffers(self, bs: int) -> tuple:
         bufs = self._block_bufs

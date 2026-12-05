@@ -27,63 +27,76 @@ class SplitMergeCompatibility(unittest.TestCase):
             for n in ast.parse((ROOT / "split.py").read_text()).body
             if isinstance(n, ast.ClassDef) and n.name == "SplitMerge"
         )
-        scope = {"TOPK": 2048, "PAGE": 64, "__package__": "split_test.dsa"}
+        scope = {
+            "TOPK": 2048,
+            "PAGE": 64,
+            "SPLIT_CAND_K": 384,
+            "__package__": "split_test.dsa",
+        }
         exec(
             compile(ast.Module(body=[node], type_ignores=[]), "split.py", "exec"), scope
         )
         return scope["SplitMerge"]
 
     def test_factory_storage_and_replicated_kernel(self):
-        for cand_k in (256, 384):
-            factory_calls, launch_calls = [], []
-            storage = types.SimpleNamespace(
-                buffer=torch.zeros(2 * 8 * (16 * cand_k + 2048), dtype=torch.int64),
-                multicast_ptr=123,
-                peer_ptrs=torch.arange(16),
-                counters=torch.zeros(8),
-                union_scratch=torch.empty(8, 16 * 2048),
-                fallback=torch.zeros(8),
-                dcp_rank=5,
-                usable=lambda rows: rows <= 8,
+        # the split merge sizes its own buffer (SPLIT_CAND_K entries + their slots); SGLang's shared
+        # default stays for day-0 DCP
+        cand_k = 384
+        factory_calls, launch_calls = [], []
+        storage = types.SimpleNamespace(
+            buffer=torch.zeros(2 * 8 * (16 * 2 * cand_k + 2048), dtype=torch.int64),
+            multicast_ptr=123,
+            peer_ptrs=torch.arange(16),
+            counters=torch.zeros(8),
+            union_scratch=torch.empty(8, 16 * 2048),
+            fallback=torch.zeros(8),
+            dcp_rank=5,
+            usable=lambda rows: rows <= 8,
+        )
+
+        def create(*args, **kwargs):
+            factory_calls.append((args, kwargs))
+            return storage
+
+        host = types.ModuleType("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
+        host.DcpTopKMerge = types.SimpleNamespace(create=create)
+        kernel = types.ModuleType(KERNEL)
+        kernel.dcp_topk_merge = lambda *a, **k: launch_calls.append((a, k))
+        with patch.dict(sys.modules, {host.__name__: host, kernel.__name__: kernel}):
+            group = types.SimpleNamespace(rank_in_group=5, world_size=16)
+            merge = self.load_split()(group, 8)
+            self.assertEqual(
+                factory_calls, [((group, 8, 2048, 5), {"cand_k": 2 * 384})]
             )
-
-            def create(*args):
-                factory_calls.append(args)
-                return storage
-
-            host = types.ModuleType("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
-            host.DcpTopKMerge = types.SimpleNamespace(create=create)
-            kernel = types.ModuleType(KERNEL)
-            kernel.dcp_topk_merge = lambda *a, **k: launch_calls.append((a, k))
-            with patch.dict(
-                sys.modules, {host.__name__: host, kernel.__name__: kernel}
-            ):
-                group = types.SimpleNamespace(rank_in_group=5, world_size=16)
-                merge = self.load_split()(group, 8)
-                self.assertEqual(factory_calls, [(group, 8, 2048, 5)])
-                self.assertTrue(merge.usable(8))
-                self.assertFalse(merge.usable(9))
-                out = torch.empty(4, 2048, dtype=torch.int32)
-                self.assertIs(merge.run("candidates", "lengths", "pages", out), out)
-                args, kwargs = launch_calls[0]
-                self.assertEqual(args, ("candidates", "lengths", "pages"))
-                self.assertTrue(kwargs["split"])
-                self.assertEqual(
-                    (kwargs["rank"], kwargs["span"], kwargs["cand_k"]), (5, 64, cand_k)
-                )
-                self.assertIs(kwargs["buffer"], storage.buffer)
-                self.assertEqual(kwargs["out_fallback"].shape, (4,))
+            self.assertTrue(merge.usable(8))
+            self.assertFalse(merge.usable(9))
+            out = torch.empty(4, 2048, dtype=torch.int32)
+            self.assertIs(
+                merge.run("candidates", "scores", "lengths", "pages", out), out
+            )
+            args, kwargs = launch_calls[0]
+            # the rescue rereads the local scores
+            self.assertEqual(args, ("candidates", "scores", "lengths", "pages"))
+            self.assertTrue(kwargs["split"])
+            self.assertFalse(
+                kwargs["release_at_entry"]
+            )  # two-stream default; one-stream passes True
+            self.assertEqual(
+                (kwargs["rank"], kwargs["span"], kwargs["cand_k"]), (5, 64, cand_k)
+            )
+            self.assertIs(kwargs["buffer"], storage.buffer)
+            self.assertEqual(kwargs["out_fallback"].shape, (4,))
 
     def test_declined_factory_remains_unusable(self):
         host = types.ModuleType("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
-        host.DcpTopKMerge = types.SimpleNamespace(create=lambda *a: None)
+        host.DcpTopKMerge = types.SimpleNamespace(create=lambda *a, **k: None)
         kernel = types.ModuleType(KERNEL)
         kernel.dcp_topk_merge = lambda *a, **k: self.fail("declined merge launched")
         with patch.dict(sys.modules, {host.__name__: host, kernel.__name__: kernel}):
             merge = self.load_split()(types.SimpleNamespace(rank_in_group=0), 8)
             self.assertFalse(merge.usable(1))
             with self.assertRaisesRegex(RuntimeError, "unavailable"):
-                merge.run(None, None, None, None)
+                merge.run(None, None, None, None, None)
 
 
 class SplitArming(unittest.TestCase):
@@ -101,9 +114,10 @@ class SplitArming(unittest.TestCase):
 
         built = []
         split = types.ModuleType("split_test.dsa.split")
-        split.SPLIT_MIN, split.TOPK = real.SPLIT_MIN, real.TOPK
+        split.SPLIT_MIN = real.SPLIT_MIN
+        split.TOPK = real.TOPK
         split.LocalIndexer = lambda device, **kw: built.append(kw) or "local"
-        merge = types.SimpleNamespace(usable=lambda rows: usable)
+        merge = types.SimpleNamespace(usable=lambda rows: usable, cand_k=384)
         split.SplitMerge = lambda group, rows: built.append(rows) or merge
         group = types.SimpleNamespace(world_size=16, rank_in_group=3)
         host = types.ModuleType("sglang.srt.distributed.parallel_state")
@@ -117,9 +131,7 @@ class SplitArming(unittest.TestCase):
             compile(ast.Module(body=[method], type_ignores=[]), "verify.py", "exec"),
             scope,
         )
-        owner = types.SimpleNamespace(
-            widths=(8, 16), query_width=8, index_topk=real.TOPK
-        )
+        owner = types.SimpleNamespace(widths=(8, 16), query_width=8, index_topk=2048)
         modules = {
             "split_test": types.ModuleType("split_test"),
             "split_test.dsa": types.ModuleType("split_test.dsa"),
@@ -132,21 +144,24 @@ class SplitArming(unittest.TestCase):
     def test_the_threshold_is_the_measured_crossover(self):
         from sgl_nvidia_mega.kimi_k31.dsa.split import SPLIT_MIN
 
-        self.assertEqual(SPLIT_MIN, 320000)
+        self.assertEqual(SPLIT_MIN, 250000)
 
     def test_it_arms_from_the_crossover_and_declines_where_it_cannot_run(self):
-        armed, built = self.build_split(320000)
+        armed, built = self.build_split(250000)
         self.assertEqual(sorted(armed), [8, 16])
         self.assertEqual(armed[8][0], "local")
         self.assertEqual(built[0], 16)  # the merge is sized for the widest step
         self.assertEqual(
-            [(kw["requests"], kw["world"], kw["rank"]) for kw in built[1:]],
-            [(1, 16, 3), (2, 16, 3)],
+            [
+                (kw["requests"], kw["world"], kw["rank"], kw["width"])
+                for kw in built[1:]
+            ],
+            [(1, 16, 3, 384), (2, 16, 3, 384)],  # candidates only: the merge's cand_k
         )
         for name, args in {
-            "below the crossover": (319999,),
-            "DCP": (320000, 8),
-            "no usable merge": (320000, 1, False),
+            "below the crossover": (249999,),
+            "DCP": (250000, 8),
+            "no usable merge": (250000, 1, False),
         }.items():
             with self.subTest(name):
                 self.assertEqual(self.build_split(*args)[0], {})

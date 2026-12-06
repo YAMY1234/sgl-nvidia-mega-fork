@@ -1184,10 +1184,8 @@ class TestStockStepMirrors(_Gemm):
             _gdn_decode_fused_proj_conv=False,
             _is_cpu=False,
             _is_cuda=True,
-            _is_xpu=False,
             _layer_norm_fwd=None,
             fused_qkvzba_split_reshape_cat_contiguous=split,
-            get_exec=None,
             qwen3_5_gdn_prefill_projection_views=None,
         )
         self.install([

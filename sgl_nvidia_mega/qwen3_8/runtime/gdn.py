@@ -52,13 +52,11 @@ SGLANG_READS = {
         "attn",
         "forward",
         "_gdn_decode_fused_proj_conv",
-        "_is_xpu",
         "_is_cpu",
         "_is_cuda",
         "_GDN_FUSED_QKVZBA_RATIOS",
         "_fp8_tuple_input",
         "_layer_norm_fwd",
-        "get_exec",
         "fix_query_key_value_ordering",
         "qwen3_5_gdn_prefill_projection_views",
         "fused_qkvzba_split_reshape_cat_contiguous",
@@ -138,6 +136,7 @@ SGLANG_MIRRORS = {
     "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
         "ff40a6653f83b8b6",
         "604e1c2afbed13db",
+        "a26759d5c3c50dc3",
     ),
 }
 
@@ -239,10 +238,8 @@ def forward(gdn, hidden_states, forward_batch):
         _gdn_decode_fused_proj_conv,
         _is_cpu,
         _is_cuda,
-        _is_xpu,
         _layer_norm_fwd,
         fused_qkvzba_split_reshape_cat_contiguous,
-        get_exec,
         qwen3_5_gdn_prefill_projection_views,
     )
 
@@ -260,7 +257,6 @@ def forward(gdn, hidden_states, forward_batch):
         packed_verify = getattr(backend, "supports_packed_verify", False)
     use_fused_proj_conv = (
         _gdn_decode_fused_proj_conv
-        and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
         and (forward_batch.forward_mode.is_decode() or packed_verify)
         and isinstance(projected_states_qkvz, torch.Tensor)
         and isinstance(projected_states_ba, torch.Tensor)

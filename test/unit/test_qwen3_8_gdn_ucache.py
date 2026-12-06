@@ -134,6 +134,9 @@ class _Env:
             fi = types.ModuleType(FI)
             fi.gated_delta_rule_mtp_ucache_flush_umma = flush
             modules[FI] = fi
+        else:
+            # Refuse the import even when FlashInfer is installed or already loaded.
+            modules[FI] = None
         proj = types.ModuleType("sglang.kernels.ops.attention.triton_gdn_fused_proj")
 
         def views(qkvz, ba, nk, nv, hk, hv):

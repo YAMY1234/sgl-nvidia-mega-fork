@@ -72,6 +72,41 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 
+def _options(device):
+    major, minor = torch.cuda.get_device_capability(device)
+    return [
+        f"--gpu-architecture=sm_{major}{minor}a".encode(),
+        b"-std=c++17",
+        b"-default-device",
+    ]
+
+
+def _compile(nvrtc, src: bytes, name: bytes, opts):
+    """(program, '') once ``src`` compiles, else (program, NVRTC's log)."""
+    prog = _check(nvrtc.nvrtcCreateProgram(src, name, 0, [], []), "create")
+    if not int(nvrtc.nvrtcCompileProgram(prog, len(opts), opts)[0]):
+        return prog, ""
+    log = b" " * _check(nvrtc.nvrtcGetProgramLogSize(prog), "log size")
+    nvrtc.nvrtcGetProgramLog(prog, log)
+    return prog, log.decode(errors="replace").strip(" \x00\n") or "compile failed"
+
+
+def arch_reason(device) -> str:
+    """'' when this NVRTC compiles for the device's arch-specific target, else why not
+    (an NVRTC older than the GPU rejects the target, which _kernel hits at warmup)."""
+    from cuda.bindings import nvrtc
+
+    opts = _options(device)
+    prog, log = _compile(
+        nvrtc, b'extern "C" __global__ void probe() {}', b"probe.cu", opts
+    )
+    nvrtc.nvrtcDestroyProgram(prog)
+    if not log:
+        return ""
+    version = ".".join(map(str, _check(nvrtc.nvrtcVersion(), "version")))
+    return f"NVRTC {version} does not compile {opts[0].decode()}: {log}"
+
+
 @cache
 def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows):
     from cuda.bindings import driver as cu
@@ -94,22 +129,10 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows):
         MINB=1,
     )
     src = "".join(f"#define {k} {v}\n" for k, v in defs.items()) + SOURCE.read_text()
-    prog = _check(
-        nvrtc.nvrtcCreateProgram(src.encode(), b"mkgdn_core.cu", 0, [], []), "create"
-    )
-    major, minor = torch.cuda.get_device_capability(device)
-    opts = [
-        f"--gpu-architecture=sm_{major}{minor}a".encode(),
-        b"-std=c++17",
-        b"-default-device",
-    ]
+    prog, log = _compile(nvrtc, src.encode(), b"mkgdn_core.cu", _options(device))
     try:
-        status = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)[0]
-        if int(status):
-            size = _check(nvrtc.nvrtcGetProgramLogSize(prog), "log size")
-            log = b" " * size
-            nvrtc.nvrtcGetProgramLog(prog, log)
-            raise RuntimeError(log.decode(errors="replace"))
+        if log:
+            raise RuntimeError(log)
         cubin = b" " * _check(nvrtc.nvrtcGetCUBINSize(prog), "cubin size")
         _check(nvrtc.nvrtcGetCUBIN(prog, cubin), "cubin")
     finally:

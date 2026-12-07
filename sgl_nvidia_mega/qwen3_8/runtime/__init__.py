@@ -502,6 +502,8 @@ def _build_gdn_front(model) -> bool:
             )
         except Exception as e:
             reason = f"the front kernels do not import: {type(e).__name__}: {e}"
+    if not reason:
+        reason = mk_core.arch_reason(torch.cuda.current_device())
     megakernel_agree(reason, what="Qwen3.8 slot gdn_front")
     if reason:
         unavailable("gdn_front", reason)

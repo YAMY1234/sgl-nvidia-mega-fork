@@ -3650,5 +3650,45 @@ class TestEngagement(unittest.TestCase):
         self.assertIn("gdn=gdn_core", logs.output[1])
 
 
+class TestGdnFrontArch(unittest.TestCase):
+    """slot gdn_front's NVRTC probe: an NVRTC older than the GPU refuses the slot at
+    build, before the first verify compiles the core (and kills the server)."""
+
+    def _reason(self, compiles):
+        from sgl_nvidia_mega.qwen3_8.kernels.ops.attention.gdn_front import mk_core
+
+        opts, destroyed = [], []
+        nvrtc = types.ModuleType("cuda.bindings.nvrtc")
+        nvrtc.nvrtcCreateProgram = lambda *a: (0, "prog")
+        nvrtc.nvrtcCompileProgram = lambda prog, n, o: (
+            opts.extend(o) or (0 if compiles else 6),
+        )
+        nvrtc.nvrtcGetProgramLogSize = lambda prog: (0, 1)
+        nvrtc.nvrtcGetProgramLog = lambda prog, log: (0,)
+        nvrtc.nvrtcDestroyProgram = lambda prog: destroyed.append(prog)
+        nvrtc.nvrtcVersion = lambda: (0, 13, 0)
+        bindings = types.ModuleType("cuda.bindings")
+        bindings.nvrtc = nvrtc
+        modules = {"cuda": types.ModuleType("cuda"), "cuda.bindings": bindings}
+        modules["cuda.bindings.nvrtc"] = nvrtc
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(torch.cuda, "get_device_capability", lambda d: (10, 7)),
+        ):
+            reason = mk_core.arch_reason(0)
+        self.assertEqual(opts[0], b"--gpu-architecture=sm_107a")
+        self.assertEqual(destroyed, ["prog"])
+        return reason
+
+    def test_a_compiling_nvrtc_admits_the_front(self):
+        self.assertEqual(self._reason(compiles=True), "")
+
+    def test_an_nvrtc_without_the_target_refuses_the_front(self):
+        self.assertEqual(
+            self._reason(compiles=False),
+            "NVRTC 13.0 does not compile --gpu-architecture=sm_107a: compile failed",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

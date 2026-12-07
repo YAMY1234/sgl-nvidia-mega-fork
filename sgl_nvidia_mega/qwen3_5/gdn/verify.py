@@ -147,10 +147,11 @@ SGLANG_MIRRORS = {
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
     "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "2aec3b7168214c1d",
-    # sglang#54074 defers bias outside the symmetric pool; unsupported rejects bias.
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
         "1d5fb1eabbb87ec4",
+        # sgl-project/sglang#54074 adds the bias after the symmetric-memory GEMM;
+        # the slot refuses an out_proj with a bias
         "a132204b66a57682",
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path

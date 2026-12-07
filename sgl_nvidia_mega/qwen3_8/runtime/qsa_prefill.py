@@ -224,7 +224,12 @@ SGLANG_MIRRORS = {
     ),
     "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "7e0f72c269f0b3bc",
     "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": "feab8e32a1d869b2",
-    "srt/layers/radix_attention.py:RadixAttention.forward": "5973e131d911edc8",
+    # sglang#55863 applies RoPE / fuses the KV store only with positions. Qwen3.8
+    # prepares rotated Q/K first and calls attention without positions, as before.
+    "srt/layers/radix_attention.py:RadixAttention.forward": (
+        "5973e131d911edc8",
+        "b277c982a10a5b4a",
+    ),
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.forward_extend": "7573fd747d4d3016",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",

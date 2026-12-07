@@ -5,14 +5,17 @@ stock fallbacks, the MTP seed rows from host lengths, and the recipe options. SG
 modules are replaced by fakes and the kernel launches by spies, so no GPU, no kernel
 build and no model weights are needed."""
 
+import ast
 import contextlib
 import enum
 import sys
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import sglang
 import torch
 
 # The plugin modules that import SGLang at load, before the fakes replace it
@@ -272,6 +275,77 @@ def _attn(qh=2, kh=1, dim=4):
         head_dim=dim,
         scaling=0.5,
     )
+
+
+def _sglang_method(relative, owner, name, **scope):
+    """Run the installed source without importing GPU model modules or test fakes."""
+    path = Path(sglang.__file__).parent / relative
+    cls = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == owner
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    source = "from __future__ import annotations\n" + ast.unparse(method)
+    exec(compile(source, str(path), "exec"), scope)
+    return scope[name]
+
+
+class TestRopeStoreContract(unittest.TestCase):
+    def test_stock_qsa_passes_prepared_qk_without_rope_positions(self):
+        forward = _sglang_method(
+            "srt/models/qwen4_exp.py",
+            "Qwen4ExpAttentionDecoderLayer",
+            "self_attention",
+            _shards_rows_over_cp=lambda fb: False,
+        )
+        fb = _fb()
+        positions = fb.positions
+        x, q, k, v = (torch.randn(8, 4) for _ in range(4))
+        indices = torch.zeros(8, 7, dtype=torch.int32)
+        layer = SimpleNamespace(
+            is_qsa=True,
+            alt_stream=None,
+            _prepare_qkv_gate=mock.Mock(return_value=(q, k, v, None)),
+            _compute_qsa_topk_indices=mock.Mock(return_value=indices),
+            attn=mock.Mock(return_value=q),
+            o_proj=lambda out: (out, None),
+        )
+        self.assertIs(forward(layer, positions, x, fb), q)
+        layer._prepare_qkv_gate.assert_called_once_with(
+            positions=positions, hidden_states=x, forward_batch=fb
+        )
+        layer.attn.assert_called_once_with(q, k, v, fb, topk_indices=indices)
+
+    def test_prepared_qk_skip_radix_rope_and_keep_the_backend_store(self):
+        backend = mock.Mock()
+        forward = _sglang_method(
+            "srt/layers/radix_attention.py",
+            "RadixAttention",
+            "forward",
+            is_in_breakable_cuda_graph=lambda: False,
+            is_in_full_prefill_graph=lambda: False,
+            padded_extend_real_tokens=lambda *a: None,
+            get_attn_backend=lambda: backend,
+        )
+        attn = _attn()
+        attn.use_prefill_attention_wrapper = False
+        attn.rotary_emb = mock.Mock(side_effect=AssertionError("RoPE applied twice"))
+        fb = _fb()
+        q, k, v = torch.randn(8, 8), torch.randn(8, 4), torch.randn(8, 4)
+        indices = torch.zeros(8, 7, dtype=torch.int32)
+        forward(attn, q, k, v, fb, topk_indices=indices)
+        attn.rotary_emb.assert_not_called()
+        args = backend.forward.call_args.args
+        self.assertIs(args[0], q)
+        self.assertEqual(args[1].data_ptr(), k.data_ptr())
+        self.assertEqual(args[2].data_ptr(), v.data_ptr())
+        self.assertIs(args[5], True)
+        self.assertEqual(backend.forward.call_args.kwargs, {"topk_indices": indices})
 
 
 class TestOptions(unittest.TestCase):
@@ -937,8 +1011,10 @@ class TestAttention(unittest.TestCase):
     def test_cold_pass_stock_and_dp_padding(self):
         fb = _fb(extend=(5, 3))
         out, q, ran, unions = self.run_attention(qp.DEFAULT, fb, valid_rows=6)
-        self.assertEqual(_STATE["backend"].calls[0][0], "store")
-        self.assertTrue(torch.equal(_STATE["backend"].calls[0][1], fb.out_cache_loc))
+        (store,) = _STATE["backend"].calls
+        self.assertEqual(store[0], "store")
+        self.assertTrue(torch.equal(store[1], fb.out_cache_loc))
+        self.assertEqual(store[2:], ((8, 1, 4), (8, 1, 4)))
         self.assertEqual(_STATE["calls"], [("cold", 6, 5)])
         self.assertEqual(out.shape, (8, 8))
         self.assertTrue(torch.equal(out[:6], q[:6] + 1))

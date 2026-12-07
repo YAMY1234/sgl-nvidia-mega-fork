@@ -53,7 +53,7 @@ SGLANG_READS = {
     "srt/model_executor/forward_batch_info.py": ("global_num_token_non_padded_cpu",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/attention/graph_utils.py": ("attention_input_scope",),
-    "srt/layers/attention/qsa/glue.py": ("resolve_qsa_sparse_backend",),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": ("resolve",),
     "srt/layers/radix_attention.py": ("tp_q_head_num", "v_head_dim"),
     "srt/layers/radix_linear_attention.py": ("num_v_heads", "head_v_dim"),
     "srt/models/qwen4_exp.py": ("_BreakablePLEBatch", "batch", "forward_idle"),
@@ -99,7 +99,6 @@ def qsa(executor, layer, hidden_states, q, k, v, st) -> torch.Tensor:
 @eager_on_graph(True)
 def _qsa(executor, layer, hidden_states, positions, q, k, v, output):
     from sglang.srt.layers.attention.graph_utils import attention_input_scope
-    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     st = _live(executor)
@@ -107,7 +106,7 @@ def _qsa(executor, layer, hidden_states, positions, q, k, v, output):
     n = _real_rows(fb, output.shape[0])
     if n:
         st.positions = positions[..., :n]
-        backend = resolve_qsa_sparse_backend(get_attn_backend())
+        backend = get_attn_backend().resolve(fb.forward_mode)
         # _eager_attention's scope: the real rows' cache slots and positions, and the
         # output rows the union kernel writes in place
         with attention_input_scope(fb, output, n, n, {}):

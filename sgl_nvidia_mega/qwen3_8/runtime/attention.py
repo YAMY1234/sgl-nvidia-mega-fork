@@ -111,7 +111,7 @@ SGLANG_READS = {
     ),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "kernels/ops/elementwise/elementwise.py": ("fused_sigmoid_mul",),
-    "srt/layers/attention/qsa/glue.py": ("resolve_qsa_sparse_backend",),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": ("resolve",),
     "srt/layers/attention/qwen_sparse_attn_backend.py": (
         "_resolve_metadata",
         "_uses_block_indices",
@@ -142,7 +142,7 @@ SGLANG_READS = {
 # With BF16 pins on, _self_attention mirrors self_attention and _qkv_gate this branch
 # of _prepare_qkv_gate
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "e88bd51bae6665bc",
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "23e32ac97559d59a",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "1af0524597d94935",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
 }
@@ -230,12 +230,12 @@ def union_pool_reasons(backend, layer_id: int) -> str:
     return ""
 
 
-def sparse_backend():
-    """The attention backend that owns the QSA layers' pool and step metadata."""
-    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+def sparse_backend(forward_mode):
+    """The attention backend that owns the QSA layers' pool and step metadata in a
+    ``forward_mode`` forward."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
-    return resolve_qsa_sparse_backend(get_attn_backend())
+    return get_attn_backend().resolve(forward_mode)
 
 
 def step(executor, layer, x, st):
@@ -314,9 +314,7 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
         attention_kwargs["topk_indices"] = topk_indices
     elif layer.is_qsa:
         if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
-            from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
-
-            resolve_qsa_sparse_backend(get_attn_backend()).prefetch_cp_kv(
+            get_attn_backend().resolve(forward_batch.forward_mode).prefetch_cp_kv(
                 layer.attn, k, v, forward_batch
             )
         attention_kwargs["topk_indices"] = layer._compute_qsa_topk_indices(
@@ -542,7 +540,9 @@ def _decomposed(executor, layer, x, st):
     if executor.qsa_draft is not None and fb.forward_mode.is_decode():
         # the pack looks the selection up itself; where it declines, SGLang's lookup
         q, k, v, gate = _qkv_gate(layer, x, positions, fb)
-        out = executor.qsa_draft.decode(layer, sparse_backend(), q, k, v, fb)
+        out = executor.qsa_draft.decode(
+            layer, sparse_backend(fb.forward_mode), q, k, v, fb
+        )
         if out is not None:
             st.ran("qsa.indexer", "mtp_lookup_in_pack")
             return _finish(executor, layer, out, gate, st, "fused_kv_lookup")
@@ -561,19 +561,19 @@ def _decomposed(executor, layer, x, st):
     out = None
     if _core_eligible(executor, fb, rows):
         out = _verify_core(
-            executor, layer, sparse_backend(), q, k, v, gate, indices, st
+            executor, layer, sparse_backend(fb.forward_mode), q, k, v, gate, indices, st
         )
     if out is None and _pool_eligible(executor, fb, rows):
         out = _verify_pool(
-            executor, layer, sparse_backend(), q, k, v, gate, indices, st
+            executor, layer, sparse_backend(fb.forward_mode), q, k, v, gate, indices, st
         )
     if out is None and _union_eligible(executor, fb, rows):
         out = _verify_union(
-            executor, layer, sparse_backend(), q, k, v, gate, indices, st
+            executor, layer, sparse_backend(fb.forward_mode), q, k, v, gate, indices, st
         )
     if out is None and _draft_union_eligible(executor, fb, rows):
         out = _draft_union(
-            executor, layer, sparse_backend(), q, k, v, gate, indices, st
+            executor, layer, sparse_backend(fb.forward_mode), q, k, v, gate, indices, st
         )
     if out is not None:
         return out
@@ -598,7 +598,7 @@ def _draft_extend(executor, layer, x, st):
     st.ran("qsa.indexer", STOCK)
     if _draft_union_eligible(executor, fb, q.shape[0]):
         out = _draft_union(
-            executor, layer, sparse_backend(), q, k, v, gate, indices, st
+            executor, layer, sparse_backend(fb.forward_mode), q, k, v, gate, indices, st
         )
         if out is not None:
             return out

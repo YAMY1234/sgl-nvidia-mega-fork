@@ -74,10 +74,11 @@ def _install(test):
         ),
         "sglang.srt.layers.attention.qsa.glue": dict(
             get_qsa_indexer_metadata=metadata,
-            resolve_qsa_sparse_backend=lambda backend: backend,
         ),
         "sglang.srt.model_executor.forward_context": dict(
-            get_attn_backend=lambda: _STATE["backend"]
+            get_attn_backend=lambda: SimpleNamespace(
+                resolve=lambda mode: _STATE["backend"]
+            )
         ),
         "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph": dict(
             is_in_breakable_cuda_graph=lambda: _STATE["breakable"]

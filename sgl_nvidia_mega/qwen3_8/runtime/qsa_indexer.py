@@ -86,10 +86,8 @@ SGLANG_READS = {
         "indexer",
         "layer_id",
     ),
-    "srt/layers/attention/qsa/glue.py": (
-        "get_qsa_indexer_metadata",
-        "resolve_qsa_sparse_backend",
-    ),
+    "srt/layers/attention/qsa/glue.py": ("get_qsa_indexer_metadata",),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": ("resolve",),
     "srt/layers/attention/qwen_sparse_attn_backend.py": (
         "should_reuse_mtp_sparse_indices",
         "should_capture_mtp_sparse_indices",
@@ -443,10 +441,7 @@ class IndexerKernels:
     def prepare(self, layer, hidden_states, positions, fb) -> Optional[_Step]:
         """This step's decisions, or None for the stock path. Host state only."""
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-        from sglang.srt.layers.attention.qsa.glue import (
-            get_qsa_indexer_metadata,
-            resolve_qsa_sparse_backend,
-        )
+        from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
             is_in_breakable_cuda_graph,
@@ -464,12 +459,11 @@ class IndexerKernels:
             or is_batch_invariant_mode_enabled()
         ):
             return None
-        backend = get_attn_backend()
-        sparse_backend = resolve_qsa_sparse_backend(backend)
+        sparse_backend = get_attn_backend().resolve(fb.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(fb):
             return None  # SGLang looks up the draft extend's captured indices
-        md = get_qsa_indexer_metadata(backend, layer.layer_id, fb)
+        md = get_qsa_indexer_metadata(sparse_backend, layer.layer_id, fb)
         rows = md.get_token_to_batch_idx().numel()
         logical = md.decode_logical_positions
         if (

@@ -66,6 +66,10 @@ STOCK = "stock"
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
+    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+        "ForwardMode",
+        "TARGET_VERIFY",
+    ),
     "kernels/plugin_kernels/nvidia/spec.py": (
         "Step",
         "mode",
@@ -428,11 +432,14 @@ class Qwen3_8Executor:
                     unavailable("gdn_front", reason)
                     self.gdn_front_ready = False
         if self.qsa_union is not None:
+            from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
             from sgl_nvidia_mega.qwen3_8.runtime import unavailable
 
             first = next(i for i, f in self.mixers.items() if f == self._qsa)
             reason = attention.union_pool_reasons(
-                attention.sparse_backend(), self.lm.model.layers[first].attn.layer_id
+                attention.sparse_backend(ForwardMode.TARGET_VERIFY),
+                self.lm.model.layers[first].attn.layer_id,
             )
             if reason:
                 unavailable("qsa_pool_fp8", reason)

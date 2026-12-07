@@ -128,10 +128,8 @@ SGLANG_READS = {
         "fused_qk_gemma_rmsnorm_rope_gate",
     ),
     "kernels/ops/elementwise/elementwise.py": ("fused_sigmoid_mul",),
-    "srt/layers/attention/qsa/glue.py": (
-        "get_qsa_indexer_metadata",
-        "resolve_qsa_sparse_backend",
-    ),
+    "srt/layers/attention/qsa/glue.py": ("get_qsa_indexer_metadata",),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": ("resolve",),
     "srt/layers/attention/qsa/qsa_indexer.py": (
         "_qsa_prefill_row_chunk_size",
         "select_prefill_tokens",
@@ -215,8 +213,8 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "e88bd51bae6665bc",
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "2cae5ae3a3167b95",
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "23e32ac97559d59a",
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
     "kernels/ops/attention/fused_qk_rmsnorm_rope_gate.py:fused_qk_gemma_rmsnorm_rope_gate": (
         "191b6d63a9473398",
@@ -439,13 +437,12 @@ def extend(executor, layer, x, st):
     options = executor.qsa_prefill
     if options is None:
         return None
-    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
         is_in_breakable_cuda_graph,
     )
 
-    backend = resolve_qsa_sparse_backend(get_attn_backend())
+    backend = get_attn_backend().resolve(st.fb.forward_mode)
     graph = is_in_breakable_cuda_graph()
     if decline_reason(layer, x, st.fb, backend, graph=graph):
         return None
@@ -561,9 +558,8 @@ def indexer(options, layer, x, positions, backend, st):
         st.ran("qsa.indexer", STOCK)
         return layer._compute_qsa_topk_indices(x, positions, fb)
     from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
-    from sglang.srt.model_executor.forward_context import get_attn_backend
 
-    md = get_qsa_indexer_metadata(get_attn_backend(), layer.layer_id, fb)
+    md = get_qsa_indexer_metadata(backend, layer.layer_id, fb)
     topk, impl = _indexer_prefill(options, layer.indexer, x, positions, fb, md, backend)
     if backend.should_capture_mtp_sparse_indices(fb):
         capture_seeds(options, backend, topk, fb, layer.layer_id, md)

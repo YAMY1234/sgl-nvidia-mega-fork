@@ -170,11 +170,12 @@ def _install(test):
 
     fakes = {
         "sglang.srt.layers.attention.qsa.glue": dict(
-            resolve_qsa_sparse_backend=lambda backend: backend,
             get_qsa_indexer_metadata=lambda backend, layer_id, fb: _STATE["md"],
         ),
         "sglang.srt.model_executor.forward_context": dict(
-            get_attn_backend=lambda: _STATE["backend"]
+            get_attn_backend=lambda: SimpleNamespace(
+                resolve=lambda mode: _STATE["backend"]
+            )
         ),
         "sglang.srt.batch_invariant_ops": dict(
             is_batch_invariant_mode_enabled=lambda: _STATE["invariant"]

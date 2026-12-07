@@ -988,7 +988,7 @@ class TestQsaPoolFp8(unittest.TestCase):
         st.fb.req_pool_indices = torch.zeros(rows // 4)
         st.fb.out_cache_loc = "out_cache_loc"
         backend = _qsa_backend(dtype, positions)
-        with mock.patch.object(attention, "sparse_backend", lambda: backend):
+        with mock.patch.object(attention, "sparse_backend", lambda mode: backend):
             out = attention.step(ex, layer, torch.zeros(rows, 8), st)
         impl = [i for op, i in st.ran_ops if op == "qsa"]
         return impl, out, ex, calls, backend
@@ -1189,7 +1189,7 @@ class TestQsaPoolFp8(unittest.TestCase):
             ex.lm.model.layers[2].attn = SimpleNamespace(layer_id=7)
             ex.qsa_union = "kernels"
             with (
-                mock.patch.object(attention, "sparse_backend", lambda: "backend"),
+                mock.patch.object(attention, "sparse_backend", lambda mode: "backend"),
                 mock.patch.object(
                     attention, "union_pool_reasons", return_value=reason
                 ) as r,
@@ -1284,7 +1284,7 @@ class TestQsaPoolFp8(unittest.TestCase):
                 1024,
                 create=True,
             ),
-            mock.patch.object(attention, "sparse_backend", lambda: backend),
+            mock.patch.object(attention, "sparse_backend", lambda mode: backend),
             mock.patch.object(qsa_draft, "indices", selected),
             mock.patch.object(qsa_indexer, "select", selected),
         ):
@@ -1460,7 +1460,7 @@ class TestQsaCore(unittest.TestCase):
         st.fb.out_cache_loc = torch.arange(rows) + 1 if loc is None else loc
         backend = backend or _core_backend(rows)
         with (
-            mock.patch.object(attention, "sparse_backend", lambda: backend),
+            mock.patch.object(attention, "sparse_backend", lambda mode: backend),
         ):
             out = attention.step(ex, layer, torch.zeros(rows, 8), st)
         impl = [i for op, i in st.ran_ops if op == "qsa"]
@@ -2460,8 +2460,8 @@ def _draft_backend(rows, **kw):
         fa2_valid_counts=kw.pop("counts", torch.zeros(16, dtype=torch.int32)),
         row_req_pool_indices=kw.pop("row_requests", None),
     )
-    scratch = lambda capacity, heads, dim, dtype, device: (
-        calls.append(("scratch", capacity, heads, dim, dtype))
+    scratch = lambda capacity, heads, dim, dtype, device, in_graph: (
+        calls.append(("scratch", capacity, heads, dim, dtype, in_graph))
         or (torch.zeros(capacity, heads, dim, dtype=dtype),) * 2
     )
     backend = SimpleNamespace(
@@ -2584,7 +2584,10 @@ class TestQsaDraft(unittest.TestCase):
         self.assertEqual(tuple(pk.shape), (3 * 2112, 2, 256))
         self.assertEqual(
             backend.calls,
-            [("tables", 3, 33, 64), ("scratch", 16 * 2112, 2, 256, torch.bfloat16)],
+            [
+                ("tables", 3, 33, 64),
+                ("scratch", 16 * 2112, 2, 256, torch.bfloat16, True),
+            ],
         )
         (kw,) = self.trtllm
         self.assertEqual(tuple(kw["query"].shape), (3, 24, 256))
@@ -2749,9 +2752,8 @@ class TestQsaDraft(unittest.TestCase):
         glue.get_qsa_indexer_metadata = lambda b, layer_id, fb: (
             order.append(("metadata", layer_id)) or "md"
         )
-        glue.resolve_qsa_sparse_backend = lambda b: b
         context = types.ModuleType("sglang.srt.model_executor.forward_context")
-        context.get_attn_backend = lambda: backend
+        context.get_attn_backend = lambda: SimpleNamespace(resolve=lambda mode: backend)
         layer = SimpleNamespace(
             layer_id=7,
             indexer=lambda x, positions, fb, md: (
@@ -2844,7 +2846,7 @@ class TestQsaDraft(unittest.TestCase):
                 1024,
                 create=True,
             ),
-            mock.patch.object(attention, "sparse_backend", lambda: "backend"),
+            mock.patch.object(attention, "sparse_backend", lambda mode: "backend"),
             mock.patch.object(qsa_draft, "indices", indices),
         ):
             attention.step(ex, layer, torch.zeros(rows, 8), st)
@@ -3067,7 +3069,7 @@ class TestQsaIndexerStreams(unittest.TestCase):
                 )
             )
             for target, name, value in (
-                (attention, "sparse_backend", lambda: "backend"),
+                (attention, "sparse_backend", lambda mode: "backend"),
                 (qsa_indexer, "select", select),
                 (qsa_draft, "indices", draft),
                 (torch.cuda, "current_stream", lambda: main),

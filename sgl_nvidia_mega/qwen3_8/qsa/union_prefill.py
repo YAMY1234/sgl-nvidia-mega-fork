@@ -79,6 +79,7 @@ try:
         fence_async_shared,
         mbarrier,
         tcgen05_mma,
+        tensor_memory_descriptor,
         tensor_memory_descriptor_type,
         tma,
     )
@@ -215,13 +216,24 @@ if _GLUON:
         ty = tensor_memory_descriptor_type(dtype, shape, tmem_layout, alloc_shape)
         return ty.get_reg_layout(num_warps=num_warps)
 
-    @gluon.jit
-    def _p_view(s_buf, BM: gl.constexpr, BN: gl.constexpr):
-        # P (BF16) in the first half of its S buffer's 32-bit columns, as the example's _borrow_s_as_p
-        p = s_buf.reinterpret(
-            gl.bfloat16, [BM, 2 * BN], TensorMemoryLayout((BM, BN), col_stride=1)
-        )
-        return p.slice(0, BN)
+    if hasattr(tensor_memory_descriptor, "reinterpret"):
+
+        @gluon.jit
+        def _p_view(s_buf, BM: gl.constexpr, BN: gl.constexpr):
+            # P (BF16) in the first half of its S buffer's 32-bit columns, as the example's _borrow_s_as_p
+            p = s_buf.reinterpret(
+                gl.bfloat16, [BM, 2 * BN], TensorMemoryLayout((BM, BN), col_stride=1)
+            )
+            return p.slice(0, BN)
+
+    else:  # Triton 3.8 (SGLang's torch 2.14.1) names it _reinterpret
+
+        @gluon.jit
+        def _p_view(s_buf, BM: gl.constexpr, BN: gl.constexpr):
+            p = s_buf._reinterpret(
+                gl.bfloat16, [BM, 2 * BN], TensorMemoryLayout((BM, BN), col_stride=1)
+            )
+            return p.slice(0, BN)
 
     @gluon.jit
     def _upa_load(

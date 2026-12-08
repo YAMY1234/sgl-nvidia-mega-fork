@@ -17,8 +17,16 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import pytest
 import torch
 import torch.nn.functional as F
+
+# The Qwen steps read SGLang's model members through its Qwen binding: import it before
+# any fake below replaces one of SGLang's Qwen modules.
+pytest.importorskip(
+    "sglang.srt.kernel_plugins.nvidia.qwen_binding",
+    reason="this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)",
+)
 
 # The plugin modules that import SGLang at load, before the fakes replace it
 from sgl_nvidia_mega.qwen3_8.kernels.ops.elementwise import qwen4_gate_post

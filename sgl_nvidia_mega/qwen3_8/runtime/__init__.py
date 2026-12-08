@@ -8,10 +8,18 @@ the KV cache is sized."""
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 
 logger = logging.getLogger(__name__)
+
+# The steps read the model's members through SGLang's Qwen binding
+# (sgl-project/sglang#56224); an SGLang without it refuses every configuration.
+QWEN_BINDING = "sglang.srt.kernel_plugins.nvidia.qwen_binding"
+NO_QWEN_BINDING = (
+    "this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)"
+)
 
 # The SGLang names this package's build and checks read (test/unit/test_contract.py)
 SGLANG_READS = {
@@ -186,6 +194,8 @@ def gdn_graph_tables() -> bool:
 
 def config_reasons(cfg, hf_config) -> list[str]:
     """Settings the executor cannot serve, checked before the weights load."""
+    if importlib.util.find_spec(QWEN_BINDING) is None:
+        return [NO_QWEN_BINDING]
     reasons = [
         f"{SLOTS_ENV}: unknown slot {name!r}"
         for name in sorted(requested_slots() - set(KNOWN_SLOTS))

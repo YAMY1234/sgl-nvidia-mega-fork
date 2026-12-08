@@ -10,6 +10,8 @@ launcher.
 
 from __future__ import annotations
 
+import importlib.util
+
 try:
     from sglang.kernels.plugin_kernels.nvidia.spec import (
         Feature,
@@ -29,6 +31,13 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_nvidia_mega.qwen3_5 import TEXT_CONFIG, runtime, topology
 from sgl_nvidia_mega.qwen3_5.plan import MAX_ROWS
+
+# The steps read the model's members through SGLang's Qwen binding
+# (sgl-project/sglang#56224); an SGLang without it refuses every configuration.
+QWEN_BINDING = "sglang.srt.kernel_plugins.nvidia.qwen_binding"
+NO_QWEN_BINDING = (
+    "this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)"
+)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -232,17 +241,21 @@ def text_config_reasons(hf_config) -> list[str]:
 
 def binding_reasons() -> list[str]:
     """[] when this SGLang has the EAGLE binding whose forward view the covered steps
-    read (``Step.view``, an ``EagleForwardView``)."""
+    read (``Step.view``, an ``EagleForwardView``) and the Qwen binding through which
+    they read the model's members."""
+    reasons = []
     try:
         from sglang.srt.kernel_plugins.nvidia.eagle_binding import (  # noqa: F401
             EagleForwardView,
         )
     except ImportError as e:
-        return [
+        reasons.append(
             f"this SGLang has no EAGLE forward view "
             f"(kernel_plugins/nvidia/eagle_binding.py: {e})"
-        ]
-    return []
+        )
+    if importlib.util.find_spec(QWEN_BINDING) is None:
+        reasons.append(NO_QWEN_BINDING)
+    return reasons
 
 
 def pd_reasons(cfg) -> list[str]:

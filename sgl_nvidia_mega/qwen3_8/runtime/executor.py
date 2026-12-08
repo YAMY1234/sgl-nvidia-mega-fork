@@ -125,11 +125,6 @@ SGLANG_READS = {
     ),
 }
 
-# The SGLang functions whose body this executor mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang). Filled in from
-# the pinned SGLang revision by test/unit/test_contract.py --update.
-SGLANG_MIRRORS = {}
-
 
 class Qwen3_8Executor:
     """One rank's covered forwards of the target or the MTP draft."""

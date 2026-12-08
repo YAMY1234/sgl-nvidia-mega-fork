@@ -23,13 +23,6 @@ SGLANG_READS = {
     "kernels/jit/utils/__init__.py": ("is_arch_support_pdl",),
 }
 
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd_1pass_kernel": "80c8989ca591478d",
-    "kernels/ops/attention/fla/layernorm_gated.py:_layer_norm_fwd": "01a3c1896f273538",
-}
-
 
 @triton.jit
 def _layer_norm_fwd_1pass_kernel(

@@ -17,7 +17,15 @@ from types import SimpleNamespace
 from typing import NamedTuple
 from unittest import mock
 
+import pytest
 import torch
+
+# The Qwen steps read SGLang's model members through its Qwen binding: import it before
+# any fake below replaces one of SGLang's Qwen modules.
+pytest.importorskip(
+    "sglang.srt.kernel_plugins.nvidia.qwen_binding",
+    reason="this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)",
+)
 
 from sgl_nvidia_mega.qwen3_8.kernels.ops.moe import fused_routing as op
 from sgl_nvidia_mega.qwen3_8.runtime import moe

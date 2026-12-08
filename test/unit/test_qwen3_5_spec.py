@@ -8,18 +8,25 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.srt.kernel_plugins.nvidia import binding as guards
-from sglang.srt.model_executor.cuda_graph_config import (
+
+# without SGLang's Qwen binding the spec refuses every setup
+pytest.importorskip(
+    "sglang.srt.kernel_plugins.nvidia.qwen_binding",
+    reason="this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)",
+)
+
+from sglang.kernels.plugin_kernels.nvidia import spec as registry  # noqa: E402
+from sglang.srt.kernel_plugins.nvidia import binding as guards  # noqa: E402
+from sglang.srt.model_executor.cuda_graph_config import (  # noqa: E402
     Backend,
     Phase,
     default_cuda_graph_config,
     with_phase,
 )
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.server_args import ServerArgs  # noqa: E402
 
-from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega.qwen3_5 import (
+from sgl_nvidia_mega import plugin  # noqa: E402
+from sgl_nvidia_mega.qwen3_5 import (  # noqa: E402
     TEXT_CONFIG,
     plan,
     runtime,
@@ -160,6 +167,11 @@ def test_an_sglang_without_the_eagle_forward_view_is_refused(monkeypatch):
         sys.modules, "sglang.srt.kernel_plugins.nvidia.eagle_binding", None
     )
     assert "this SGLang has no EAGLE forward view" in _refusal()
+
+
+def test_an_sglang_without_the_qwen_binding_is_refused(monkeypatch):
+    monkeypatch.setitem(sys.modules, spec.QWEN_BINDING, None)
+    assert spec.NO_QWEN_BINDING in _refusal()
 
 
 @pytest.mark.parametrize(

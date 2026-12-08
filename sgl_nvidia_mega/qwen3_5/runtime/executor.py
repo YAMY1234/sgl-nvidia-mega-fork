@@ -59,8 +59,6 @@ SGLANG_READS = {
     "srt/models/qwen3_vl.py": (
         "forward(get_embedding)",
         "forward(pp_proxy_tensors)",
-        "is_mrope_enabled",
-        "capture_aux_hidden_states",
         "model",
     ),
     "srt/model_executor/forward_batch_info.py": ("mrope_positions", "forward_mode"),
@@ -69,9 +67,6 @@ SGLANG_READS = {
     ),
     "srt/models/qwen3_5.py": (
         "Qwen3_5LinearDecoderLayer",
-        "layers",
-        "start_layer",
-        "end_layer",
         '"_is_layer_to_capture"',
     ),
     "srt/layers/aux_hidden_states.py": ("AuxHiddenStateList",),
@@ -83,18 +78,7 @@ SGLANG_READS = {
         "tokens_per_request",
         "mamba",
     ),
-}
-
-# The SGLang functions whose body this module mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang)
-SGLANG_MIRRORS = {
-    "srt/models/qwen3_vl.py:Qwen3VLForConditionalGeneration.forward": (
-        "d394d79ba7fa7b31",
-        "dbdcf4b88a2c0d40",
-    ),
-    "srt/models/qwen3_5.py:Qwen3_5ForCausalLM.forward": "9e530b264ce30ad6",
-    "srt/models/qwen3_5.py:Qwen3_5LinearDecoderLayer.forward": "2298a57111f9430e",
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward": "6473f673a1a0796b",
+    "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 
 
@@ -119,6 +103,7 @@ class Qwen35Verify:
         parity=None,
         speculative_runtime_hooks=None,
     ):
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
         from sglang.srt.models.qwen3_5 import Qwen3_5LinearDecoderLayer
 
         self.lm, self.slots, self.bound = lm, slots, bound
@@ -137,12 +122,12 @@ class Qwen35Verify:
             else {}
         )
         self._pools_checked = False
-        m = lm.model
+        m = member(lm, "lm.model")
         self.mixers = {
             i: gdn.step
-            if isinstance(m.layers[i], Qwen3_5LinearDecoderLayer)
+            if isinstance(member(m, "model.layers")[i], Qwen3_5LinearDecoderLayer)
             else attention.step
-            for i in range(m.start_layer, m.end_layer)
+            for i in range(member(m, "model.start_layer"), member(m, "model.end_layer"))
         }
 
     def summary(self) -> str:
@@ -229,8 +214,10 @@ class Qwen35Verify:
     @torch.no_grad()
     def _forward(self, step, input_ids, positions, forward_batch):
         """``Qwen3VLForConditionalGeneration.forward`` for a covered step."""
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
+
         lm = self.lm
-        if lm.is_mrope_enabled:
+        if member(lm, "lm.is_mrope_enabled"):
             positions = forward_batch.mrope_positions
         st = StepState(
             lm=lm,
@@ -243,7 +230,9 @@ class Qwen35Verify:
             view=step.view,
         )
         hidden, aux = self._language_model(st, embedding.embed(st))
-        return logits.logits(st, hidden, aux if lm.capture_aux_hidden_states else None)
+        return logits.logits(
+            st, hidden, aux if member(lm, "lm.capture_aux_hidden_states") else None
+        )
 
     def _language_model(self, st, hidden):
         """``Qwen3_5ForCausalLM.forward``: the layers and the final norm; returns the
@@ -251,13 +240,14 @@ class Qwen35Verify:
         from sglang.srt.eplb.expert_distribution import (
             get_global_expert_distribution_recorder,
         )
+        from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 
         m = st.model
         boundary.open_stream(st)
         aux = AuxHiddenStateList()
-        for i in range(m.start_layer, m.end_layer):
-            layer = m.layers[i]
+        for i in range(member(m, "model.start_layer"), member(m, "model.end_layer")):
+            layer = member(m, "model.layers")[i]
             capture = aux if getattr(layer, "_is_layer_to_capture", False) else None
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden = self._layer(i, layer, hidden, st, capture)

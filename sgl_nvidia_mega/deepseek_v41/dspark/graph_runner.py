@@ -380,8 +380,8 @@ class TargetGraphRunner(_RoundRunner):
 
 
 class DraftGraphRunner(_RoundRunner):
-    """The draft graphs: the deferred draft KV stores at their head, and the
-    metadata prep on a side stream the megakernel's draft forward joins."""
+    """The draft graphs: the deferred draft KV stores forked at their head, and the
+    metadata prep on a side stream where the megakernel's draft forward joins both."""
 
     built = None  # the draft megakernel, or None: the draft forward is SGLang's
     deferred = None  # DeferredDraftKVStore, or None
@@ -420,13 +420,15 @@ class DraftGraphRunner(_RoundRunner):
 
     def _run_in_graph_metadata_prep(self, attn_backend, forward_batch) -> None:
         prep = partial(super()._run_in_graph_metadata_prep, attn_backend, forward_batch)
-        if not (self._joins and forward_batch.input_ids.numel() in self.built.widths):
-            return prep()
+        joins = self._joins and forward_batch.input_ids.numel() in self.built.widths
         if self.deferred is not None:
             self.deferred.capture_head_hook(self, forward_batch)
-        if self._fork is None:
-            return prep()
-        self._fork.fork(prep)
+        if joins and self._fork is not None:
+            return self._fork.fork(prep)
+        prep()
+        if not joins and self.deferred is not None:
+            # SGLang's draft forward has no join point: the stores overlap the prep only.
+            self.deferred.join()
 
 
 SGLANG_MOVED = {

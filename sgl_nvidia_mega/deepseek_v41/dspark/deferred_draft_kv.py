@@ -6,8 +6,10 @@ draft graph (deferred draft KV).
 The projection of the committed rows' target hidden forks onto a side stream at the
 target's logits processor, overlapping the LM head and the accept; the static
 epilogue joins it and stages the store. The next draft graph runs the store on a
-side stream forked at its head and joined at its first KV store; an eager draft, or
-a graph that would not cover every staged row, writes it eagerly first.
+side stream forked at its head. The megakernel's draft forward joins it at its first
+KV store; SGLang's draft forward has no join point, so its graph joins it after the
+metadata prep. An eager draft, or a graph that would not cover every staged row,
+writes it eagerly first.
 
 A draft forward writes only the staged rows of the requests it carries and that were
 not retracted since; a prefill in between leaves the staging pending. Every write
@@ -260,13 +262,11 @@ class DeferredDraftKVStore:
         )
 
     def join(self) -> None:
-        """At the draft's first KV store: the store waits for the forked stores."""
+        """Before the draft's first KV store: wait for the forked stores."""
         if self._fork_unjoined and _capturing():
             torch.cuda.current_stream().wait_event(self._store_done)
             self._fork_unjoined = False
-            logger.info(
-                "DSpark draft graph: deferred draft KV store joined at the first KV store"
-            )
+            logger.info("DSpark draft graph: deferred draft KV store joined")
 
     def disarm(self) -> None:
         """Drop whatever warmups or captures staged on placeholder inputs."""

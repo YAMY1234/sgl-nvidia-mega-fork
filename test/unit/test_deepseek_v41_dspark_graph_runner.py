@@ -351,13 +351,14 @@ def _draft(monkeypatch, built, *, forks):
     monkeypatch.setattr(
         DecodeCudaGraphRunner, "_run_in_graph_metadata_prep", stock_prep
     )
-    deferred = NS(capture_head_hook=Mock(), disarm=Mock())
+    deferred = NS(capture_head_hook=Mock(), join=Mock(), disarm=Mock())
     runner = object.__new__(
         bind(DraftGraphRunner, gate=RoundGate(), built=built, deferred=deferred)
     )
     runner._joins = built is not None and built.can_join_before_kv_write
     order = []
     deferred.capture_head_hook.side_effect = lambda *a: order.append("deferred")
+    deferred.join.side_effect = lambda: order.append("join")
     stock_prep.side_effect = lambda *a: order.append("prep")
     runner._fork = (
         NS(fork=lambda prep: (order.append("fork"), prep())) if forks else None
@@ -379,21 +380,32 @@ def test_the_megakernel_draft_writes_deferred_kv_then_forks_its_prep(monkeypatch
     assert order == ["deferred", "prep"]
 
 
+@pytest.mark.parametrize("forks", [True, False])
+def test_sglangs_draft_forward_joins_the_deferred_kv_after_its_prep(monkeypatch, forks):
+    """A width the megakernel's draft does not build: SGLang's forward has no join
+    point, so the graph joins the forked stores before that forward starts."""
+    built = NS(can_join_before_kv_write=True, widths=(3,))
+    runner, deferred, order = _draft(monkeypatch, built, forks=forks)
+    fb = NS(input_ids=torch.zeros(6, dtype=torch.int64))
+    runner._run_in_graph_metadata_prep("backend", fb)
+    assert order == ["deferred", "prep", "join"]
+    deferred.capture_head_hook.assert_called_once_with(runner, fb)
+
+
 @pytest.mark.parametrize(
     "built",
     [
         None,  # the draft has no megakernel
         NS(can_join_before_kv_write=False, widths=(6,)),
-        NS(can_join_before_kv_write=True, widths=(3,)),  # not this graph's width
     ],
 )
-def test_a_draft_forward_that_cannot_join_keeps_sglangs_prep(monkeypatch, built):
-    runner, deferred, order = _draft(monkeypatch, built, forks=False)
+def test_a_draft_without_deferred_kv_keeps_sglangs_prep(monkeypatch, built):
+    runner, _, order = _draft(monkeypatch, built, forks=False)
+    runner.deferred = None  # what maybe_build_deferred_draft_kv gives such a draft
     runner._run_in_graph_metadata_prep(
         "backend", NS(input_ids=torch.zeros(6, dtype=torch.int64))
     )
     assert order == ["prep"]
-    deferred.capture_head_hook.assert_not_called()
 
 
 def test_the_draft_capture_leaves_the_deferred_kv_disarmed(monkeypatch):

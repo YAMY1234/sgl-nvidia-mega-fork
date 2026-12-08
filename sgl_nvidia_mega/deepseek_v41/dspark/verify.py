@@ -497,6 +497,7 @@ SGLANG_READS = {
         "_draft_folds_static_commit",
         "_sim_bonus_args",
         "_simulated_rows",
+        "_tp_sync",
         "bonus_buf",
         "cap_trim_lens_buf",
         "commit_ctx",

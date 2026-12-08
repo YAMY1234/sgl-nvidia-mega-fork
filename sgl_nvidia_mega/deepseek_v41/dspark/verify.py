@@ -427,10 +427,7 @@ def build_block_accept(
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": (
-        "7ef8512f41c9b673",
-        "eac38db69c491277",
-    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "7ef8512f41c9b673",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "79684f4ec83752f5",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "e989047cad78728f",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
@@ -438,19 +435,10 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "b090f895e2eb2f65",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "9dc681d9665df630",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": (
-        "5da2ef54f303b316",
-        "aa3dfd92aa0e08b6",
-    ),
-    "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": (
-        "df30931aca9d3b9a",
-        "c2d022ea228aad1f",
-    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "5da2ef54f303b316",
+    "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": "df30931aca9d3b9a",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": (
-        "100435cc8658bc14",
-        "a436c8152d4b8682",
-    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "100435cc8658bc14",
 }
 
 
@@ -549,5 +537,5 @@ SGLANG_READS = {
         "seq_lens_cpu",
         "batch_size",
     ),
+    "srt/models/inkling2_mtp.py": ("store_verify_commit",),
 }
-SGLANG_OPTIONAL_READS = {"srt/models/inkling2_mtp.py": ("store_verify_commit",)}

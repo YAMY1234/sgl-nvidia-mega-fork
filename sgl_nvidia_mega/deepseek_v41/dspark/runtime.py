@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
-from importlib.util import find_spec
 
 import torch
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
@@ -54,10 +53,7 @@ logger = logging.getLogger(__name__)
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": (
-        "f9c668c8a8ee06ea",
-        "119e4c3bd8e2aaef",
-    ),
+    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "f9c668c8a8ee06ea",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "677aed8688637f51",
@@ -122,12 +118,7 @@ class DSparkRuntime:
         self._capture_bs = tuple(sorted(get_exec().graph.cuda_graph_config.decode.bs))
         parallel = get_parallel()
         self._build_refusal = (
-            "the host retains the stock DSpark deferred KV implementation"
-            if find_spec(
-                "sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv"
-            )
-            is not None
-            else "verify is not static"
+            "verify is not static"
             if self._verify_planner.mode_value != "static"
             else "attention DP owns different local batches"
             if parallel.attn_dp_enabled
@@ -886,11 +877,6 @@ SGLANG_READS = {
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
     "srt/speculative/ragged_verify.py": ("verify_lens",),
-}
-SGLANG_OPTIONAL_READS = {
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py": (
-        "DeferredDraftKVStore",
-    ),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
         "pull",
         "round_sampling",
@@ -903,8 +889,17 @@ SGLANG_OPTIONAL_READS = {
         "seeded",
     ),
 }
-# sgl-project/sglang#54361 adds the binding file above and this parameter; until
-# SGLang has it, the contract test skips the read, naming the change.
+# sgl-project/sglang#54361 adds the binding file and the propose parameter; until
+# SGLang main has it, the contract test skips these reads, naming the change.
 SGLANG_REQUIRES = {
     "srt/speculative/dspark_components/dspark_draft.py:propose(before_forward)": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:pull": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:round_sampling": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:sampled": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:greedy": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:grammar": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:logprobs": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:edits_logits": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:truncates": "sglang#54361",
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:seeded": "sglang#54361",
 }

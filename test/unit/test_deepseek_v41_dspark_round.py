@@ -22,10 +22,6 @@ from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
 )
 
 
-def _host_moved_code(monkeypatch, *, legacy=False):
-    monkeypatch.setattr(runtime, "find_spec", lambda name: object() if legacy else None)
-
-
 def _batch(bs=2, *, mode=ForwardMode.DECODE, facts=None, **changes):
     return NS(
         **(
@@ -346,28 +342,16 @@ def test_verify_step_commits_round_data(
 
 
 @pytest.mark.parametrize(
-    "device, widths, reason, legacy",
+    "device, widths, reason",
     [
-        ("cpu", (3, 6), "CUDA graphs are unavailable", False),
-        (
-            "cuda",
-            (),
-            "the target build covers none of the configured graph widths",
-            False,
-        ),
-        (
-            "cuda",
-            (3, 6),
-            "the host retains the stock DSpark deferred KV implementation",
-            True,
-        ),
+        ("cpu", (3, 6), "CUDA graphs are unavailable"),
+        ("cuda", (), "the target build covers none of the configured graph widths"),
     ],
 )
 @pytest.mark.parametrize("simulate", [False, True])
 def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
-    monkeypatch, device, widths, reason, legacy, simulate
+    monkeypatch, device, widths, reason, simulate
 ):
-    _host_moved_code(monkeypatch, legacy=legacy)
     names = runtime.DSPARK_BINDINGS
     scalar = torch.zeros(1, dtype=torch.int64) if simulate else None
     rng = torch.Generator().manual_seed(7) if simulate else None
@@ -433,7 +417,6 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
 def test_construction_reads_no_pool_and_binds_both_graph_runners(
     monkeypatch, simulate_fold
 ):
-    _host_moved_code(monkeypatch)
     from sglang.srt.layers.attention.dsv4 import unified_kv_gate
 
     from sgl_nvidia_mega.deepseek_v41.dspark import deferred_draft_kv

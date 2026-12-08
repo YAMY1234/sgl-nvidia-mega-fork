@@ -431,10 +431,7 @@ SGLANG_MOVED = {
     "srt/layers/attention/deepseek_v4_backend.py:_replan_topk_in_graph": "6ffdb9daf30fe802",
     "srt/model_executor/runner/decode_cuda_graph_runner.py:_attention_variant_during_prep": "2b579dc75f017211",
     "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._forks_draft_metadata_prep": "fd506a39ecb4caec",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._run_in_graph_metadata_prep": (
-        "ebb374e31f87f35e",
-        "564ce9a4b892656c",
-    ),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._run_in_graph_metadata_prep": "ebb374e31f87f35e",
     "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._wants_early_verify_metadata": "7387a915cb1a2fb2",
     "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner.stage_verify_metadata_early": "87184a309462096c",
     "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._take_early_verify_metadata": "97ff64fc06025ea3",

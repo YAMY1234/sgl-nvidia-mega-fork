@@ -222,10 +222,8 @@ SGLANG_MOVED = {
         "bd49e45c33cdf883",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:TargetVerifyExecutor.accept_and_finalize": (
-        "ea0601fded343e97",
-        "34f114536d789c3e",
-        "05ca8525ea59ef92",
         "38ae954af338f2f7",
+        "05ca8525ea59ef92",
     ),
 }
 

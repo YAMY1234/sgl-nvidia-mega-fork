@@ -1,24 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The DSpark whole round, admitted locally before any RNG draw or launch."""
+"""The DSpark whole round, declined before any RNG draw or launch."""
 
 from __future__ import annotations
 
 import logging
 from bisect import bisect_left
 from importlib.util import find_spec
-from types import SimpleNamespace
 
 import torch
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
-from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
-    DSparkAdmission,
-    GraphOwner,
+from sglang.srt.layers.attention.graph_variants import (
+    create_dsv41_candidate_graph_variants,
 )
-from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -35,18 +33,18 @@ from sgl_nvidia_mega.deepseek_v41.dspark.deferred_draft_kv import (
     maybe_build_deferred_draft_kv,
 )
 from sgl_nvidia_mega.deepseek_v41.dspark.early_verify_metadata import (
-    STAGED_SLOTS,
-    VerifyInputSources,
+    EarlyVerifyMetadata,
+)
+from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
+    DraftGraphRunner,
+    RoundGate,
+    TargetGraphRunner,
+    bind,
 )
 from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
     make_rejection_noise,
 )
-from sgl_nvidia_mega.deepseek_v41.dspark.metadata import (
-    DraftMetadataAdapter,
-    MetadataState,
-    TargetMetadataAdapter,
-)
-from sgl_nvidia_mega.deepseek_v41.dspark.protocol import DSPARK_BINDINGS, DSPARK_GUARDS
+from sgl_nvidia_mega.deepseek_v41.dspark.protocol import DSPARK_BINDINGS
 from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
@@ -57,12 +55,8 @@ logger = logging.getLogger(__name__)
 
 SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": (
-        "9c00c770af836b0e",
-        "9e4450416d90c8c9",
-        "e93fad6c7dc0e0e7",
-        "e9191c77e31b4fb0",
-        "d67dc06920995115",
-        "3b76c25b66ea03ed",
+        "f9c668c8a8ee06ea",
+        "119e4c3bd8e2aaef",
     ),
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",
@@ -74,13 +68,14 @@ SGLANG_MOVED = {
 
 class DSparkRuntime:
     bindings = DSPARK_BINDINGS
-    guards = DSPARK_GUARDS
+    # The DecodeCudaGraphRunner subclasses SGLang captures the two graphs with; None
+    # while this build serves no round.
+    target_graph_runner = None
+    draft_graph_runner = None
 
     def __init__(self, binding, built):
         self._binding = binding
-        self._built = built
         pull = binding.pull
-        self.graph_owners = pull("graph_owners")
         self.device = pull("device")
         self.gamma = pull("gamma")
         self.verify_num_draft_tokens = pull("verify_num_draft_tokens")
@@ -97,12 +92,7 @@ class DSparkRuntime:
         self._commit_target_mamba_states_after_verify = pull(
             "commit_target_mamba_states"
         )
-        self._commit_hidden = pull("commit_hidden")
-        self._publish_acceptance = pull("publish_acceptance")
-        self._metadata = None
-        self._proposer = SimpleNamespace(
-            propose=pull("propose"), draft_block_ids_view=pull("draft_block_ids_view")
-        )
+        self._proposer = pull("proposer")
         self._resolve_draft_sampler = lambda: pull("draft_sampler")
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.verify_num_draft_tokens, device=self.device
@@ -113,12 +103,13 @@ class DSparkRuntime:
             self._simulate_acc_len > 0 and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
         )
         self._sim_draw_ahead = self._simulated_num_correct_drafts is not None
+        self._early = None
         self._verify_inputs_ready = None
         self._verify_epilogue = None
         self._deferred_draft_kv = None
         self._sampling_accept_graph = None
         self._rejection_noise = (
-            make_rejection_noise(pull("random_seed"), self.device)
+            make_rejection_noise(self.target_worker.random_seed, self.device)
             if torch.device(self.device).type == "cuda"
             else None
         )
@@ -126,6 +117,8 @@ class DSparkRuntime:
         self.num_sim_draws_ahead = 0
         self.num_relayed_in_graph_steps = 0
         self._declines = set()
+        # Open while this runtime's round runs; its graphs replay only then.
+        self._gate = RoundGate()
         self._capture_bs = tuple(sorted(get_exec().graph.cuda_graph_config.decode.bs))
         parallel = get_parallel()
         self._build_refusal = (
@@ -157,7 +150,8 @@ class DSparkRuntime:
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
-        widths = (
+        # The batch sizes whose padded verify width the target build covers.
+        self._batch_sizes = (
             frozenset(
                 bs
                 for bs in range(1, max(self._capture_bs) + 1)
@@ -168,149 +162,126 @@ class DSparkRuntime:
             if not self._build_refusal
             else frozenset()
         )
-        if not widths and not self._build_refusal:
+        if not self._batch_sizes and not self._build_refusal:
             self._build_refusal = (
                 "the target build covers none of the configured graph widths"
             )
-        if self._build_refusal and parallel.tp_rank == 0:
-            logger.info("DSpark round runs stock: %s", self._build_refusal)
-        self.admission = DSparkAdmission(batch_sizes=widths, sampled_batch_sizes=widths)
-        if not self._build_refusal:
-            draft_built = built_megakernel(self.draft_model)
-            self._metadata = MetadataState(
-                device=self.device,
-                target_runner=self.model_runner,
-                draft_built=draft_built,
-                captured_req_width=self.verify_num_draft_tokens,
-                unified_kv=is_unified_kv_triton(),
-                host_metadata=(
-                    self.model_runner.lora_manager is not None
-                    or get_exec().overlap.enable_two_batch_overlap
-                ),
+        if self._build_refusal:
+            if parallel.tp_rank == 0:
+                logger.info("DSpark round runs stock: %s", self._build_refusal)
+            return
+        draft_built = built_megakernel(self.draft_model)
+        if (
+            create_dsv41_candidate_graph_variants(
+                self.model_runner,
+                ForwardMode.TARGET_VERIFY,
+                self.verify_num_draft_tokens,
             )
-            self._verify_inputs_ready = self._metadata.inputs_ready
-            self.graph_owners.reserve_inputs("target", STAGED_SLOTS)
-            self._deferred_draft_kv = maybe_build_deferred_draft_kv(
-                static_verify=True,
-                draft_is_moe=uses_compressed_kv_attention(
-                    self.draft_model_runner.model_config.hf_config
-                ),
-                max_bs=max(self._capture_bs),
-                stride=self.verify_num_draft_tokens,
-                device=self.device,
-                kv_injector=self._kv_injector,
-                target_built=built,
-                draft_built=draft_built,
-            )
-            self._metadata.deferred = self._deferred_draft_kv
-        if not self._build_refusal:
-            self._verify_epilogue = VerifyEpilogue(
-                max_bs=max(self._capture_bs),
-                verify_num_draft_tokens=self.verify_num_draft_tokens,
-                device=self.device,
-                tp_sync=self._tp_sync,
-                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
-                simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
-                deferred_draft_kv=self._deferred_draft_kv,
-                commit_ctx=CommitContext(
-                    draft_model=self.draft_model,
-                    block_pos_offsets=self._block_pos_offsets,
-                    resolve_pool=lambda: self.draft_model_runner.token_to_kv_pool,
-                    resolve_req_to_token=lambda: (
-                        self.model_runner.req_to_token_pool.req_to_token
-                    ),
-                    kv_injector=self._kv_injector,
-                    resolve_engram_hasher=lambda: (
-                        self.model_runner.ngram_embedding_manager.engram_hasher
-                    ),
-                ),
-            )
-            self._verify_executor.verify_epilogue = self._verify_epilogue
-            self._sampling_accept_graph = DsparkSamplingAcceptGraph(
-                epilogue=self._verify_epilogue,
-                resolve_draft_sampler=self._resolve_draft_sampler,
-                tp_sync=self._tp_sync,
-                block_verification=get_spec().speculative_use_block_verification,
-                device=self.device,
-                rejection_noise=self._rejection_noise,
-            )
-        if not self._build_refusal:
-            self.graph_owners.set_owner_factory("target", self._target_owner)
-            self.graph_owners.set_owner_factory("draft", self._draft_owner)
-        self.before_draft_forward = (
-            self._deferred_draft_kv.before_draft_forward
-            if self._deferred_draft_kv is not None
-            else None
+            is not None
+        ):
+            self._early = EarlyVerifyMetadata(device=self.device, log_every=4096)
+            self._verify_inputs_ready = torch.cuda.Event()
+        self._deferred_draft_kv = maybe_build_deferred_draft_kv(
+            static_verify=True,
+            draft_is_moe=uses_compressed_kv_attention(
+                self.draft_model_runner.model_config.hf_config
+            ),
+            max_bs=max(self._capture_bs),
+            stride=self.verify_num_draft_tokens,
+            device=self.device,
+            kv_injector=self._kv_injector,
+            target_built=built,
+            draft_built=draft_built,
         )
-
-    def _target_owner(self, key):
-        # The constructor runs before request/KV pool allocation. Lease only
-        # once the first target graph is selected, before capture starts.
-        if self._verify_epilogue.future_relay is None:
-            self._verify_epilogue.future_relay = self._binding.pull("relay_lease")()
-            self._verify_epilogue._post_fold = True
-        return GraphOwner(
-            "plugin",
-            self._verify_epilogue.capture_hook,
-            TargetMetadataAdapter(
-                self._metadata, release_graph=self._release_target_graph
+        self._verify_epilogue = VerifyEpilogue(
+            max_bs=max(self._capture_bs),
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            device=self.device,
+            tp_sync=self._tp_sync,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+            deferred_draft_kv=self._deferred_draft_kv,
+            commit_ctx=CommitContext(
+                draft_model=self.draft_model,
+                block_pos_offsets=self._block_pos_offsets,
+                resolve_pool=lambda: self.draft_model_runner.token_to_kv_pool,
+                resolve_req_to_token=lambda: (
+                    self.model_runner.req_to_token_pool.req_to_token
+                ),
+                kv_injector=self._kv_injector,
+                resolve_engram_hasher=lambda: (
+                    self.model_runner.ngram_embedding_manager.engram_hasher
+                ),
             ),
         )
-
-    def _release_target_graph(self, phase):
-        # Staged inputs are private per target runner, including all its views.
-        storage = phase.runner.buffers.out_cache_loc.untyped_storage().data_ptr()
-        retired = {
-            key
-            for key, io in self._verify_epilogue.static_io.items()
-            if io.out_cache_loc.untyped_storage().data_ptr() == storage
-        }
-        self._sampling_accept_graph.release_static_io(retired)
-        for key in retired:
-            del self._verify_epilogue.static_io[key]
-
-    def _draft_owner(self, key):
-        return GraphOwner(
-            "plugin",
-            self.graph_owners.stock_tail("draft"),
-            DraftMetadataAdapter(self._metadata),
+        self._verify_executor.verify_epilogue = self._verify_epilogue
+        self._sampling_accept_graph = DsparkSamplingAcceptGraph(
+            epilogue=self._verify_epilogue,
+            resolve_draft_sampler=self._resolve_draft_sampler,
+            tp_sync=self._tp_sync,
+            block_verification=get_spec().speculative_use_block_verification,
+            device=self.device,
+            rejection_noise=self._rejection_noise,
+        )
+        self.target_graph_runner = bind(
+            TargetGraphRunner,
+            gate=self._gate,
+            epilogue=self._verify_epilogue,
+            accept_graph=self._sampling_accept_graph,
+            early=self._early,
+        )
+        self.draft_graph_runner = bind(
+            DraftGraphRunner,
+            gate=self._gate,
+            built=draft_built,
+            deferred=self._deferred_draft_kv,
         )
 
-    def capture_draft_graphs(self, capture_stock, *, capture_decode_cuda_graph):
-        capture_stock(capture_decode_cuda_graph=capture_decode_cuda_graph)
-        if self._deferred_draft_kv is not None:
-            self._deferred_draft_kv.disarm()
-
-    def _unserved(self, batch, coordination_plan):
+    def _unserved(self, batch) -> str:
+        """Why the round runs SGLang's way, or ""; rank-uniform, before any launch."""
         if self._build_refusal:
             return self._build_refusal
-        if coordination_plan is not None:
-            return "DP coordination owns this round"
-        if not self.admission.admits(batch):
+        sampling = self._binding.round_sampling(batch)
+        if (
+            batch.forward_mode != ForwardMode.DECODE
+            or batch.batch_size() not in self._batch_sizes
+            # Mixed greedy and sampled rows, or a sampled truncation.
+            or (sampling.sampled and (sampling.greedy or sampling.truncates))
+            or sampling.edits_logits
+            or sampling.grammar
+            or sampling.seeded
+            or sampling.logprobs
+        ):
             return "the scheduler facts exceed the build's round capabilities"
         return ""
 
-    def decode_round(
-        self, batch, *, on_publish, grammar_barrier, coordination_plan=None
-    ):
-        reason = self._unserved(batch, coordination_plan)
+    def decode_round(self, batch, *, on_publish):
+        """The whole decode round, or None (nothing launched) for SGLang's."""
+        reason = self._unserved(batch)
         if reason:
             if reason not in self._declines and get_parallel().tp_rank == 0:
                 logger.info("DSpark round runs stock: %s", reason)
                 self._declines.add(reason)
+            if self._deferred_draft_kv is not None:
+                # SGLang's draft forward runs eager and writes none of the rows the
+                # last verify graph staged: write them first.
+                self._deferred_draft_kv.before_draft_forward(
+                    graph_bs=None, reqs=batch.reqs
+                )
             return None
-        self._binding.start_round()
-        return self._round(
-            batch, on_publish=on_publish, grammar_barrier=grammar_barrier
-        )
-
-    def finish_previous_round(self):
-        if self._metadata is not None:
-            self._metadata.finish()
+        self._gate.id += 1
+        self._gate.open = True
+        try:
+            return self._round(batch, on_publish=on_publish)
+        finally:
+            self._gate.open = False
 
     def reset_cache(self):
-        if self._metadata is not None:
-            self._metadata.reset()
+        # The staged rows' slots were just freed.
+        if self._early is not None:
+            self._early.discard()
+        if self._deferred_draft_kv is not None:
+            self._deferred_draft_kv.disarm()
 
     def _sampling_graph_eligible(
         self,
@@ -360,7 +331,7 @@ class DSparkRuntime:
         # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
         return accept.num_correct_drafts + 1 + accept.cap_trim_lens
 
-    def _round(self, batch, *, on_publish, grammar_barrier):
+    def _round(self, batch, *, on_publish):
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
         draft_input = batch.spec_info
@@ -403,9 +374,9 @@ class DSparkRuntime:
 
         sampling_info = batch.sampling_info
         facts = batch.sampling_info.facts
-        # Simulated acceptance overrides correct_len; the bonus is drawn at that row
-        # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
-        # draft and accept greedy, on a greedy stand-in for the batch's info.
+        # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
+        # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
+        # the draft and accept greedy, on a greedy stand-in for the batch's info.
         simulate_bonus_sampling_info = None
         if (
             self._simulated_num_correct_drafts is not None
@@ -549,7 +520,9 @@ class DSparkRuntime:
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
@@ -596,6 +569,10 @@ class DSparkRuntime:
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
         accept = verify.commit(accept, logits_output=logits_output)
+        if batch.hisparse_coordinator is not None:
+            batch.hisparse_coordinator.commit_spec_accept_lens(
+                batch, accept.accept_lens
+            )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,
@@ -632,17 +609,13 @@ class DSparkRuntime:
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
         )
-        next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus_tokens,
-            new_seq_lens=accept.new_seq_lens,
-        )
-        self._publish_acceptance(
-            accept.new_seq_lens,
-            on_publish=on_publish,
-            bonus_tokens=next_draft_input.bonus_tokens,
-            confidence=confidence,
-            relayed=relay is not None,
-        )
+        if relay is not None:
+            relay.published_seq_lens = accept.new_seq_lens
+        if on_publish is not None:
+            if confidence is not None:
+                on_publish(accept.new_seq_lens, confidence=confidence)
+            else:
+                on_publish(accept.new_seq_lens)
 
         self._commit_target_mamba_states_after_verify(
             batch=batch,
@@ -658,7 +631,7 @@ class DSparkRuntime:
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         if not folded_commit:
             with self._draft_context():
-                self._commit_hidden(
+                self._verify_executor.commit_hidden(
                     batch=batch,
                     layout=layout,
                     hidden_strided=hidden_strided,
@@ -695,6 +668,12 @@ class DSparkRuntime:
             dp_tier_num_tokens=None,
         )
 
+        next_draft_input = make_next_draft_input(
+            bonus_tokens=accept.bonus_tokens,
+            new_seq_lens=accept.new_seq_lens,
+        )
+        if relay is not None:
+            relay.published_bonus = next_draft_input.bonus_tokens
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
@@ -733,16 +712,21 @@ class DSparkRuntime:
             )
 
     def _stage_target_verify_metadata(self, *, batch, verify_window, seq_lens_cpu):
-        self._metadata.stage_verify_metadata_early(
-            sources=VerifyInputSources(
-                positions=verify_window.positions_2d.reshape(-1),
-                out_cache_loc=verify_window.verify_cache_loc,
-                req_pool_indices=batch.req_pool_indices,
-                seq_lens=batch.seq_lens,
+        """Right after the draft graph's launch; the sources are the tensors the verify
+        batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
+        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        if not isinstance(target_runner, TargetGraphRunner):
+            return
+        target_runner.stage_verify_metadata_early(
+            seq_lens=batch.seq_lens,
+            req_pool_indices=batch.req_pool_indices,
+            out_cache_loc=verify_window.verify_cache_loc,
+            positions=verify_window.positions_2d.reshape(-1),
+            max_seq_len=(
+                int(seq_lens_cpu.max())
+                if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+                else None
             ),
-            max_seq_len=int(seq_lens_cpu.max())
-            if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
-            else None,
             after=self._verify_inputs_ready,
         )
 
@@ -759,7 +743,6 @@ SGLANG_MOVED_TO = {
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "attn_dp_enabled",
-        "enable_two_batch_overlap",
         "pp_size",
         "speculative_use_block_verification",
     ),
@@ -771,15 +754,25 @@ SGLANG_READS = {
         "envs",
     ),
     "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel",),
-    "srt/layers/attention/dsv4/unified_kv_gate.py": ("is_unified_kv_triton",),
+    "srt/layers/attention/graph_variants.py": (
+        "create_dsv41_candidate_graph_variants",
+    ),
     "srt/layers/logits_processor.py": (
         "hidden_states",
         "next_token_logits",
         "sampling_mask_output",
     ),
-    "srt/managers/overlap_utils.py": ("adopted",),
+    "srt/managers/hisparse_coordinator.py": ("commit_spec_accept_lens",),
+    "srt/managers/overlap_utils.py": (
+        "adopted",
+        "published_bonus",
+        "published_seq_lens",
+    ),
     "srt/managers/schedule_batch.py": (
+        "batch_size",
         "forward_iter",
+        "forward_mode",
+        "hisparse_coordinator",
         "req_pool_indices",
         "reqs",
         "sampling_info",
@@ -788,10 +781,11 @@ SGLANG_READS = {
         "spec_info",
         "spec_verify_tier_num_tokens",
     ),
-    "srt/managers/tp_worker.py": ("model_runner", "random_seed"),
+    "srt/managers/tp_worker.py": ("model_runner", "random_seed", "sampling_barrier"),
     "srt/managers/utils.py": ("GenerationBatchResult",),
+    "srt/model_executor/forward_mode.py": ("ForwardMode", "DECODE", "TARGET_VERIFY"),
     "srt/model_executor/model_runner.py": (
-        "lora_manager",
+        "decode_cuda_graph_runner",
         "model",
         "model_config",
         "ngram_embedding_manager",
@@ -836,6 +830,7 @@ SGLANG_READS = {
     "srt/speculative/dspark_components/dspark_draft.py": (
         "DraftProposal",
         "acceptance_features",
+        "draft_block_ids_view",
         "confidence",
         "confidence_raw",
         "draft_block",
@@ -870,7 +865,7 @@ SGLANG_READS = {
         "begin_simulated_step",
         "begin_static_step",
         "can_run_cuda_graph",
-        "capture_hook",
+        "commit_hidden",
         "run_compact",
         "run_non_compact",
         "verify_epilogue",
@@ -897,14 +892,19 @@ SGLANG_OPTIONAL_READS = {
         "DeferredDraftKVStore",
     ),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
-        "DSparkAdmission",
-        "GraphOwner",
-        "admits",
         "pull",
-        "reserve_inputs",
-        "release_runner",
-        "set_owner_factory",
-        "start_round",
-        "stock_tail",
+        "round_sampling",
+        "sampled",
+        "greedy",
+        "grammar",
+        "logprobs",
+        "edits_logits",
+        "truncates",
+        "seeded",
     ),
+}
+# sgl-project/sglang#54361 adds the binding file above and this parameter; until
+# SGLang has it, the contract test skips the read, naming the change.
+SGLANG_REQUIRES = {
+    "srt/speculative/dspark_components/dspark_draft.py:propose(before_forward)": "sglang#54361",
 }

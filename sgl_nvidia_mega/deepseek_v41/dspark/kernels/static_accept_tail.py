@@ -234,18 +234,9 @@ def static_accept_tail_torch(
 
 SGLANG_MOVED = {
     "kernels/ops/speculative/dspark/static_accept_tail.py:_static_accept_tail_kernel": "b3aa8c862078a065",
-    "kernels/ops/speculative/dspark/static_accept_tail.py:static_accept_tail": (
-        "0f5577ec38942795",
-        "41c7c9366152b6b5",
-    ),
-    "kernels/ops/speculative/dspark/static_accept_tail.py:_static_accept_tail_triton": (
-        "d08d9bb572057adc",
-        "6a60e614bb864b35",
-    ),
-    "kernels/ops/speculative/dspark/static_accept_tail.py:static_accept_tail_torch": (
-        "d65445972d28a9c3",
-        "38359aec5efe4f3a",
-    ),
+    "kernels/ops/speculative/dspark/static_accept_tail.py:static_accept_tail": "41c7c9366152b6b5",
+    "kernels/ops/speculative/dspark/static_accept_tail.py:_static_accept_tail_triton": "6a60e614bb864b35",
+    "kernels/ops/speculative/dspark/static_accept_tail.py:static_accept_tail_torch": "38359aec5efe4f3a",
 }
 
 SGLANG_READS = {

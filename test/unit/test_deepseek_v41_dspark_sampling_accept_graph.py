@@ -206,6 +206,11 @@ def test_cpu_region_keeps_each_verify_graphs_hidden(monkeypatch):
         ),
     )
     epi.begin_static_step(bs, armed=False)
+    # Built at a warmup; this test drives the capture alone.
+    epi.future_relay = SimpleNamespace(
+        new_seq_lens=torch.zeros(bs, dtype=torch.int64),
+        output_tokens=torch.zeros(bs, dtype=torch.int64),
+    )
 
     def accept(io, *, verify_lens, gate, gated, **_):
         epi.accept_lens_buf.fill_(1)

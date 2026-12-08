@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""CPU checks for whole-round admission and phase order."""
+"""CPU checks of the round: what it declines, its phase order, its construction."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -10,13 +10,16 @@ import pytest
 import torch
 
 host = pytest.importorskip("sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding")
-if not hasattr(host, "DSparkAdmission"):
-    pytest.skip("SGLang has no local DSpark admission", allow_module_level=True)
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime
+from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
+    DraftGraphRunner,
+    RoundGate,
+    TargetGraphRunner,
+)
 
 
 def _host_moved_code(monkeypatch, *, legacy=False):
@@ -44,13 +47,12 @@ def _batch(bs=2, *, mode=ForwardMode.DECODE, facts=None, **changes):
 
 def _runtime():
     obj = runtime.DSparkRuntime.__new__(runtime.DSparkRuntime)
-    obj.admission = host.DSparkAdmission(
-        batch_sizes=frozenset({1, 2}), sampled_batch_sizes=frozenset({1, 2})
-    )
+    obj._batch_sizes = frozenset({1, 2})
     obj._build_refusal = ""
     obj._declines = set()
-    obj._metadata = NS(device="cpu")
-    obj._binding = NS(start_round=Mock())
+    obj._binding = host.DSparkBinding(NS(), frozenset())
+    obj._deferred_draft_kv = None
+    obj._gate = RoundGate()
     return obj
 
 
@@ -75,11 +77,30 @@ def test_decline_precedes_rng_mutation_and_phases(monkeypatch, changes):
     before = torch.get_rng_state().clone()
     batch = _batch(**changes)
     original = vars(batch).copy()
-    assert obj.decode_round(batch, on_publish=None, grammar_barrier=None) is None
+    assert obj.decode_round(batch, on_publish=None) is None
     assert vars(batch) == original
     assert torch.equal(torch.get_rng_state(), before)
-    obj._binding.start_round.assert_not_called()
+    assert not obj._gate.open and obj._gate.id == 0
     obj._round.assert_not_called()
+
+
+def test_the_gate_is_open_only_while_a_served_round_runs():
+    obj = _runtime()
+    seen = []
+
+    def round_(batch, *, on_publish):
+        seen.append((obj._gate.open, obj._gate.id))
+        if len(seen) == 2:
+            raise RuntimeError("the round failed")
+        return "result"
+
+    obj._round = round_
+    assert obj.decode_round(_batch(), on_publish=None) == "result"
+    assert not obj._gate.open
+    with pytest.raises(RuntimeError, match="the round failed"):
+        obj.decode_round(_batch(), on_publish=None)
+    assert seen == [(True, 1), (True, 2)]
+    assert not obj._gate.open
 
 
 @pytest.mark.parametrize(
@@ -149,6 +170,7 @@ def test_verify_step_commits_round_data(
     batch.req_pool_indices = torch.tensor([1, 2])
     batch.reqs = [object(), object()]
     batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
+    batch.hisparse_coordinator = None
     batch.sampling_info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
     if path == "region" or simulated_greedy:
         batch.sampling_info.facts = SamplingFacts()
@@ -200,7 +222,8 @@ def test_verify_step_commits_round_data(
     obj.device, obj.gamma, obj.verify_num_draft_tokens = "cpu", width - 1, width
     obj._block_pos_offsets = torch.arange(width)
     obj.target_worker = NS(
-        model_runner=NS(model=object(), sampling_pipeline=NS(bind_verify=bind_verify))
+        model_runner=NS(model=object(), sampling_pipeline=NS(bind_verify=bind_verify)),
+        sampling_barrier=barrier,
     )
     engram_lens, committed_lens = torch.zeros(bs), torch.zeros(bs)
     kv = torch.zeros_like(hidden)
@@ -229,7 +252,7 @@ def test_verify_step_commits_round_data(
         simulate_fold=False,
         folds_static_commit=False,
         folds_engram_commit=False,
-        future_relay=None,
+        future_relay=NS(adopted=True),
         begin_static_step=lambda *a: None,
         begin_sim_bonus=lambda *a: None,
         read_block_accept_lens=lambda *a: None,
@@ -252,34 +275,36 @@ def test_verify_step_commits_round_data(
         events.append("target")
         return NS(logits_output=logits, can_run_cuda_graph=path != "eager")
 
+    def commit_hidden(**kw):
+        mask = torch.arange(width)[None, :] < kw["commit_lens"][:, None]
+        kv.copy_(hidden * mask[:, :, None])
+
     obj._verify_executor = NS(
         verify_epilogue=epilogue,
         begin_simulated_step=lambda: None,
         run_non_compact=target_verify,
         accept_and_finalize=eager_or_folded_accept,
+        commit_hidden=commit_hidden,
     )
     obj._sampling_accept_graph = NS(run=lambda **kw: accept, committed_engram=False)
     obj._commit_target_mamba_states_after_verify = lambda **kw: committed_lens.copy_(
         kw["accept_lens"]
     )
 
-    def commit_hidden(**kw):
-        mask = torch.arange(width)[None, :] < kw["commit_lens"][:, None]
-        kv.copy_(hidden * mask[:, :, None])
-
-    obj._commit_hidden = commit_hidden
     published = {}
 
-    def publish(new_seq_lens, *, bonus_tokens, **kw):
-        published.update(seq=new_seq_lens.clone(), bonus=bonus_tokens.clone())
+    def publish(new_seq_lens, **kw):
+        # A graph accept publishes through the relay the verify graph scattered into.
+        if path != "eager":
+            assert epilogue.future_relay.published_seq_lens is new_seq_lens
+        published.update(seq=new_seq_lens.clone())
 
-    obj._publish_acceptance = publish
     obj._verify_inputs_ready = obj._deferred_draft_kv = None
     obj._simulated_num_correct_drafts = torch.tensor([1]) if simulated_greedy else None
     obj._simulate_acc_len = 2 if simulated_greedy else 0
     obj._simulate_acc_greedy = simulated_greedy
     obj._sim_draw_ahead = False
-    obj.num_folded_verify_ids_steps = 0
+    obj.num_folded_verify_ids_steps = obj.num_relayed_in_graph_steps = 0
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *a: None)
     monkeypatch.setattr(
         torch, "get_device_module", lambda *a: NS(current_stream=lambda: None)
@@ -292,7 +317,7 @@ def test_verify_step_commits_round_data(
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
     )
-    result = obj._round(batch, on_publish=None, grammar_barrier=barrier)
+    result = obj._round(batch, on_publish=publish)
     assert barrier.call_count == int(first_row_only)
     expected_lens = torch.tensor([1, 1] if first_row_only else [2, 1])
     expected_seq = lens + expected_lens
@@ -301,7 +326,11 @@ def test_verify_step_commits_round_data(
     assert torch.equal(result.block_accept_lens, torch.tensor([2, 1]))
     assert torch.equal(result.new_seq_lens, expected_seq)
     assert torch.equal(published["seq"], expected_seq)
-    assert torch.equal(published["bonus"], expected_bonus)
+    bonus = result.next_draft_input.bonus_tokens
+    assert torch.equal(bonus.view(-1), expected_bonus)
+    assert obj.num_relayed_in_graph_steps == int(path != "eager")
+    if path != "eager":
+        assert epilogue.future_relay.published_bonus is bonus
     assert torch.equal(committed_lens, expected_lens)
     assert torch.equal(engram_lens, expected_lens)
     assert torch.equal(
@@ -348,7 +377,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         device=device,
         gamma=2,
         verify_num_draft_tokens=3,
-        _target_worker=target,
+        target_worker=target,
         model_runner=target_runner,
         draft_model_runner=NS(),
         draft_model=torch.nn.Linear(1, 1),
@@ -359,9 +388,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _observers=object(),
         _observe_acceptance=lambda **kw: None,
         _commit_target_mamba_states_after_verify=lambda **kw: None,
-        _verify_executor=NS(
-            commit_hidden=lambda **kw: None, _simulated_acc_len_rng=rng
-        ),
+        _simulated_acc_len_rng=rng,
         _simulated_num_correct_drafts=scalar,
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
@@ -383,39 +410,27 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
     )
     monkeypatch.setattr(
         runtime,
-        "MetadataState",
-        Mock(side_effect=AssertionError("unserved build claimed metadata")),
+        "built_megakernel",
+        Mock(side_effect=AssertionError("an unserved build read the draft build")),
     )
-    monkeypatch.setattr(host, "megakernel_agree", lambda *a, **kw: None)
     binding = host.DSparkBinding(worker, names)
     with runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(2 if simulate else 0):
         obj = runtime.DSparkRuntime(binding, NS(widths=widths))
-    assert not obj.admission.batch_sizes
+    assert not obj._batch_sizes
     assert obj._build_refusal == reason
-    assert obj._metadata is None
-    assert not hasattr(worker, "_metadata")
+    # SGLang keeps its own graph runners, and its round every time.
+    assert obj.target_graph_runner is None and obj.draft_graph_runner is None
+    assert obj._early is None and obj._deferred_draft_kv is None
+    assert obj._verify_epilogue is None and obj._sampling_accept_graph is None
     assert obj._simulated_num_correct_drafts is scalar
     assert obj._verify_executor._simulated_acc_len_rng is rng
-    if legacy:
-        assert obj._deferred_draft_kv is None
-        assert obj._verify_epilogue is None
-        assert obj.before_draft_forward is None
-        stock_kv = torch.zeros(2, 3)
-        hidden = torch.arange(6).reshape(2, 3)
-        binding.graph_owners.set_stock_tail("target", stock_kv.copy_)
-        monkeypatch.setattr(host, "get_parallel", lambda: NS(tp_rank=0))
-        # The host dispatch declines before effects; its original graph tail remains usable.
-        dispatch = host.DSparkDispatch(obj, binding)
-        assert dispatch.decode_round(_batch()) is None
-        owner = binding.graph_owners.select(host.GraphKey(1, "target", ("size", 2)))
-        assert owner.name == "stock"
-        owner.tail(hidden)
-        assert torch.equal(stock_kv, hidden)
-        assert binding.future_relay is None
+    obj._round = Mock(side_effect=AssertionError("an unserved build ran a round"))
+    assert obj.decode_round(_batch(), on_publish=None) is None
+    obj.reset_cache()
 
 
 @pytest.mark.parametrize("simulate_fold", [False, True])
-def test_scheduler_allocates_pools_before_the_first_target_owner(
+def test_construction_reads_no_pool_and_binds_both_graph_runners(
     monkeypatch, simulate_fold
 ):
     _host_moved_code(monkeypatch)
@@ -464,7 +479,6 @@ def test_scheduler_allocates_pools_before_the_first_target_owner(
     monkeypatch.setattr(
         runtime, "get_spec", lambda: NS(speculative_use_block_verification=False)
     )
-    monkeypatch.setattr(runtime, "is_unified_kv_triton", lambda: False)
     monkeypatch.setattr(unified_kv_gate, "is_unified_kv_triton", lambda: False)
     monkeypatch.setattr(
         deferred_draft_kv,
@@ -478,7 +492,6 @@ def test_scheduler_allocates_pools_before_the_first_target_owner(
     monkeypatch.setattr(
         deferred_draft_kv, "get_disagg", lambda: NS(disaggregation_mode="null")
     )
-    monkeypatch.setattr(host, "megakernel_agree", Mock())
     draft_built = NS(can_join_before_kv_write=True)
     monkeypatch.setattr(runtime, "built_megakernel", lambda model: draft_built)
     text_config = NS(
@@ -514,7 +527,7 @@ def test_scheduler_allocates_pools_before_the_first_target_owner(
         device="cuda",
         gamma=2,
         verify_num_draft_tokens=3,
-        _target_worker=NS(model_runner=target_runner, random_seed=7),
+        target_worker=NS(model_runner=target_runner, random_seed=7),
         model_runner=target_runner,
         draft_model_runner=draft_runner,
         draft_model=torch.nn.Linear(1, 1),
@@ -525,17 +538,12 @@ def test_scheduler_allocates_pools_before_the_first_target_owner(
         _observers=object(),
         _observe_acceptance=lambda **kw: None,
         _commit_target_mamba_states_after_verify=lambda **kw: None,
-        _verify_executor=NS(
-            commit_hidden=lambda **kw: None,
-            _simulated_acc_len_rng=torch.Generator().manual_seed(7),
-        ),
+        _simulated_acc_len_rng=torch.Generator().manual_seed(7),
         _simulated_num_correct_drafts=torch.zeros(1, dtype=torch.int64),
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
     )
     binding = host.DSparkBinding(worker, runtime.DSPARK_BINDINGS)
-    lease = Mock(wraps=binding._lease_relay)
-    monkeypatch.setattr(binding, "_lease_relay", lease)
     with (
         runtime.envs.SGLANG_SIMULATE_ACC_LEN.override(2),
         runtime.envs.SGLANG_DSPARK_SIMULATE_FOLD.override(simulate_fold),
@@ -543,30 +551,20 @@ def test_scheduler_allocates_pools_before_the_first_target_owner(
         obj = runtime.DSparkRuntime(
             binding, NS(widths=(3, 6), supports_dspark_projection=True)
         )
-    assert obj.admission.batch_sizes == frozenset({1, 2})
-    assert obj._metadata.early is not None
+    assert obj._batch_sizes == frozenset({1, 2})
     assert obj._deferred_draft_kv is not None
     assert obj._verify_epilogue.simulate_fold is simulate_fold
+    # Built by the first verify graph's warmup, from the pool's size then.
     assert obj._verify_epilogue.future_relay is None
-    assert not obj._verify_epilogue._post_fold
-    lease.assert_not_called()
 
-    for runner in runners:
-        runner.req_to_token_pool = NS(req_to_token=torch.empty((5, 16)))
-        runner.token_to_kv_pool = object()
-        runner.attn_backend = object()
-        runner.ready = True
-    lease.assert_not_called()
-    key = host.GraphKey(1, "target", ("size", 1), "candidate_filtered")
-    owner = obj.graph_owners.select(key)
-    assert owner.tail == obj._verify_epilogue.capture_hook
-    assert obj._verify_epilogue.future_relay is binding.future_relay
-    assert binding.future_relay.new_seq_lens.shape == (5,)
-    assert obj._verify_epilogue._post_fold
-    lease.assert_called_once_with()
-    obj.graph_owners.select(key)
-    obj.graph_owners.select(
-        host.GraphKey(1, "target", ("size", 2), "candidate_unfiltered")
-    )
-    obj.graph_owners.select(host.GraphKey(2, "draft", ("size", 1)))
-    lease.assert_called_once_with()
+    # The classes SGLang captures the two graphs with carry this runtime's stores.
+    target, draft = obj.target_graph_runner, obj.draft_graph_runner
+    assert issubclass(target, TargetGraphRunner) and target is not TargetGraphRunner
+    assert issubclass(draft, DraftGraphRunner) and draft is not DraftGraphRunner
+    assert target.gate is draft.gate is obj._gate
+    assert target.epilogue is obj._verify_epilogue
+    assert target.accept_graph is obj._sampling_accept_graph
+    assert target.early is obj._early is not None
+    assert draft.built is draft_built
+    assert draft.deferred is obj._deferred_draft_kv
+    assert TargetGraphRunner.epilogue is None and DraftGraphRunner.built is None

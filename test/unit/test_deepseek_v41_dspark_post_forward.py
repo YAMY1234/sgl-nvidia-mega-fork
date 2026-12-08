@@ -46,7 +46,10 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
     epi._tp_sync = SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False)
     epi.folds_engram_commit = False
     epi.static_io = {}
-    epi._post_fold = False
+    epi.future_relay = SimpleNamespace(
+        new_seq_lens=torch.zeros(64, dtype=torch.int64),
+        output_tokens=torch.zeros(64, dtype=torch.int64),
+    )
     # No fused-norm pool: the epilogue returns right after the engram commit.
     epi.commit_ctx = SimpleNamespace(
         resolve_engram_hasher=lambda: SimpleNamespace(history=history),

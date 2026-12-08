@@ -645,8 +645,6 @@ def test_the_dspark_binding_exports_what_the_runtime_declares(path):
         _assigned(binding, "BINDINGS")
     )
     assert not missing, f"{_id(path)}: SGLang does not bind {sorted(missing)}"
-    guards = _assigned(runtime, "DSPARK_GUARDS")
-    assert guards is not None and ast.literal_eval(guards) == {}, _id(path)
 
 
 def _built_classes() -> dict:

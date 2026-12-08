@@ -21,6 +21,10 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
 )
 from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.managers.overlap_utils import (
+    FutureRelayBuffers,
+    offer_future_relay_buffers,
+)
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
@@ -71,7 +75,6 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         simulate_fold=False,
         fused_accept_tail=True,
         deferred_draft_kv=None,
-        future_relay=None,
     ):
         super().__init__(
             max_bs=max_bs,
@@ -87,8 +90,8 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         )
         self._accept_tail_logged = set()
         self.deferred_draft_kv = deferred_draft_kv
-        self.future_relay = future_relay
-        self._post_fold = future_relay is not None
+        # Built at the first warmup and offered to the FutureMap, which adopts it.
+        self.future_relay: Optional[FutureRelayBuffers] = None
         self.gated_commit_lens_buf = torch.zeros(
             (max_bs,), dtype=torch.int32, device=device
         )
@@ -138,8 +141,7 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
             verify_lens,
             gate,
         )
-        if self._post_fold:
-            self._scatter_future_relay(io.req_pool_indices, bs)
+        self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
             return committed_engram
         if self._draft_folds_static_commit:
@@ -285,8 +287,19 @@ class VerifyEpilogue(DsparkVerifyEpilogue):
         return True
 
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
-        if self.future_relay is None:
+        """Unconditional: a step that takes another accept publishes and stashes on
+        the host afterwards. Padded rows index slot 0, every pool's dummy row."""
+        if self.commit_ctx is None:
             return
+        if self.future_relay is None:
+            assert not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            ), "the future relay is built at a warmup, before capture"
+            self.future_relay = FutureRelayBuffers(
+                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+                device=req_pool_indices.device,
+            )
+            offer_future_relay_buffers(self.future_relay)
         rows = req_pool_indices[:bs].to(torch.int64)
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
@@ -416,48 +429,27 @@ def build_block_accept(
 SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": (
         "7ef8512f41c9b673",
-        "3176c2ef6f463b4c",
-        "42a5ee5a28c214d7",
         "eac38db69c491277",
     ),
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": (
-        "8e1b2852bcbd4db0",
-        "1ef953d58e959567",
-        "79684f4ec83752f5",
-    ),
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": (
-        "462357ae9ddd1793",
-        "e989047cad78728f",
-    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "79684f4ec83752f5",
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "e989047cad78728f",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": (
-        "cdef489a190def6e",
-        "bd6b1a0007d90310",
-    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": "bd6b1a0007d90310",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "b090f895e2eb2f65",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": (
-        "16a7931956b861d3",
-        "9dc681d9665df630",
-    ),
+    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "9dc681d9665df630",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": (
-        "548c220dd6ed45c5",
-        "905049bcb76573a4",
-        "aa3dfd92aa0e08b6",
         "5da2ef54f303b316",
+        "aa3dfd92aa0e08b6",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": (
-        "925202fcb72151e3",
-        "4d2e19e1422d14bc",
-        "c2d022ea228aad1f",
         "df30931aca9d3b9a",
+        "c2d022ea228aad1f",
     ),
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": (
-        "a040c2fabc3a2966",
-        "6439513f60924b64",
-        "a436c8152d4b8682",
         "100435cc8658bc14",
+        "a436c8152d4b8682",
     ),
 }
 
@@ -493,7 +485,12 @@ SGLANG_READS = {
     "kernels/ops/speculative/dspark/simulated_bonus.py": (
         "simulated_bonus_partials_graph",
     ),
-    "srt/managers/overlap_utils.py": ("new_seq_lens", "output_tokens"),
+    "srt/managers/overlap_utils.py": (
+        "FutureRelayBuffers",
+        "new_seq_lens",
+        "offer_future_relay_buffers",
+        "output_tokens",
+    ),
     "srt/sampling/verify_accept.py": (
         "BlockAccept",
         "num_correct_drafts",

@@ -153,7 +153,7 @@ def test_commits_select_draft_model_config(monkeypatch, operation):
                         resolve_pool=lambda: (
                             injector.draft_model_runner.token_to_kv_pool
                         ),
-                        resolve_req_to_token=lambda: None,
+                        resolve_req_to_token=lambda: torch.empty((64, 1)),
                         kv_injector=injector,
                     ),
                 )
@@ -249,6 +249,40 @@ class TestDeferredCommit(CustomTestCase):
                             deferred_draft_kv.commit_lens.tolist()[:3], [2, 0, 3]
                         )
 
+    def test_a_declined_round_writes_the_staging_before_sglang_drafts(self):
+        """Round N staged its rows; round N+1 is declined. The runtime writes them
+        before it returns, except the rows of a request that left or was retracted,
+        so SGLang's eager draft forward finds nothing pending."""
+        from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import RoundGate
+        from sgl_nvidia_mega.deepseek_v41.dspark.runtime import DSparkRuntime
+
+        a, b, c = (_staged_req() for _ in range(3))
+        injector = _Injector()
+        deferred_draft_kv = _deferred_draft_kv(injector)
+        # Even with a draft graph that would have written them itself.
+        deferred_draft_kv._forked_bs = {MAX_BS}
+        _stage(deferred_draft_kv, 3)
+        deferred_draft_kv.note_staged([a, b, c])
+        c.retraction_count += 1
+
+        runtime = DSparkRuntime.__new__(DSparkRuntime)
+        runtime._unserved = lambda batch: "declined"
+        runtime._declines = {"declined"}
+        runtime._deferred_draft_kv = deferred_draft_kv
+        runtime._gate = RoundGate()
+        runtime._round = lambda *a, **kw: self.fail("a declined round ran")
+        # b finished after round N; c was retracted and readmitted.
+        batch = SimpleNamespace(reqs=[c, a])
+        self.assertIsNone(runtime.decode_round(batch, on_publish=None))
+
+        (store,) = injector.stores
+        rows = store["swa_loc"][: 3 * STRIDE].view(3, STRIDE)
+        self.assertEqual((rows != -1).sum(dim=1).tolist(), [2, 0, 0])
+        self.assertFalse(deferred_draft_kv.pending)
+        self.assertFalse(runtime._gate.open)
+        deferred_draft_kv.before_draft_forward(graph_bs=None, reqs=batch.reqs)
+        self.assertEqual(len(injector.stores), 1)
+
 
 class TestEpilogueStagesOnlyAfterItsProjection(CustomTestCase):
     def _run(self, projected: bool, *, bs=2, ring=False, device="cpu"):
@@ -270,7 +304,7 @@ class TestEpilogueStagesOnlyAfterItsProjection(CustomTestCase):
                 draft_model=None,
                 block_pos_offsets=torch.arange(STRIDE),
                 resolve_pool=lambda: injector.draft_model_runner.token_to_kv_pool,
-                resolve_req_to_token=lambda: None,
+                resolve_req_to_token=lambda: torch.empty((64, 1)),
                 kv_injector=injector,
             ),
             deferred_draft_kv=deferred_draft_kv,

@@ -161,11 +161,12 @@ class DsparkSamplingAcceptGraph:
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
-    def release_static_io(self, retired: set[tuple[int, int]]) -> None:
-        keys = [key for key in self._warmed_up if (key[0], key[2]) in retired]
-        for key in keys:
-            self._graphs.pop(key, None)
-            self._warmed_up.remove(key)
+    def release_static_io(self) -> None:
+        """The verify graphs are being replaced: forget their static IO and the
+        regions recorded over it."""
+        self._epilogue.static_io.clear()
+        self._graphs.clear()
+        self._warmed_up.clear()
 
     def run(
         self, *, bs: int, target_logits: torch.Tensor, target_hidden: torch.Tensor
@@ -264,10 +265,7 @@ class DsparkSamplingAcceptGraph:
 
 # The plugin includes sglang#52529; these digests still identify the host originals.
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": (
-        "b1d885e4b6890aa0",
-        "5de2dc88e1d80f21",
-    ),
+    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": "5de2dc88e1d80f21",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.__init__": "fc7bb6ed0c2ac3bf",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.run": "7a767e1820db1bf8",
     "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph._run": "3ea83b9c13b112b0",

@@ -151,6 +151,10 @@ class VerifyExecutor(TargetVerifyExecutor):
         super().__init__(**kwargs)
         self._simulated_acc_len_rng = simulated_acc_len_rng
         self._rejection_noise = rejection_noise
+        # The eager accept reads its own copies, not the base's private attributes.
+        self._accept_tp_sync = kwargs["tp_sync"]
+        self._accept_block_verification = kwargs.get("block_verification", False)
+        self._accept_num_correct_drafts = kwargs.get("simulated_num_correct_drafts")
 
     def accept_and_finalize(
         self,
@@ -186,7 +190,7 @@ class VerifyExecutor(TargetVerifyExecutor):
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             cutoff_layout=layout,
-            block_verification=self._block_verification,
+            block_verification=self._accept_block_verification,
             rejection_noise=self._rejection_noise,
         )
         greedy_bonus = (
@@ -205,9 +209,9 @@ class VerifyExecutor(TargetVerifyExecutor):
             draft_tokens=draft_tokens,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
-            tp_sync=self._tp_sync,
+            tp_sync=self._accept_tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=self._accept_num_correct_drafts,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -262,12 +266,9 @@ SGLANG_READS = {
     "srt/speculative/dspark_components/dspark_verify.py": (
         "TargetVerifyExecutor",
         "_accepts_on_shards",
-        "_block_verification",
         "_draft_probs",
         "_simulated_acc_len_rng",
         "_simulated_bonus_seed",
-        "_simulated_num_correct_drafts",
-        "_tp_sync",
         "gamma",
         "verify_epilogue",
         "verify_num_draft_tokens",

@@ -15,6 +15,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 )
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 
+from sgl_nvidia_mega.deepseek_v41.dspark import accept as accept_mod
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime as worker_mod
 from sgl_nvidia_mega.deepseek_v41.dspark.accept import VerifyExecutor
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
@@ -89,10 +90,8 @@ def test_ahead_matches_after_draft():
     assert w.num_sim_draws_ahead == steps
 
 
-def test_alternating_stock_and_plugin_keeps_one_simulation_sequence():
-    reference, stock, plugin = _worker(), _worker(), _worker()
-    shared = stock._verify_executor
-    plugin._verify_executor = VerifyExecutor(
+def _plugin_executor(**kwargs):
+    return VerifyExecutor(
         target_worker=SimpleNamespace(
             random_seed=1234,
             model_runner=SimpleNamespace(
@@ -104,6 +103,14 @@ def test_alternating_stock_and_plugin_keeps_one_simulation_sequence():
         gamma=GAMMA,
         verify_num_draft_tokens=GAMMA + 1,
         model_runner=object(),
+        **kwargs,
+    )
+
+
+def test_alternating_stock_and_plugin_keeps_one_simulation_sequence():
+    reference, stock, plugin = _worker(), _worker(), _worker()
+    shared = stock._verify_executor
+    plugin._verify_executor = _plugin_executor(
         tp_sync=object(),
         verify_epilogue=plugin._verify_executor.verify_epilogue,
         simulate_acc_len=3.51,
@@ -118,6 +125,42 @@ def test_alternating_stock_and_plugin_keeps_one_simulation_sequence():
         info = None if temps is None else SimpleNamespace(temperatures=temps)
         current._begin_simulated_step_ahead(bs=BS, simulate_bonus_sampling_info=info)
         assert _snapshot(current) == _snapshot(reference)
+
+
+def test_eager_accept_reads_the_executors_own_copies(monkeypatch):
+    tp_sync, correct_len = object(), torch.zeros((1,), dtype=torch.int64)
+    executor = _plugin_executor(
+        tp_sync=tp_sync,
+        simulated_num_correct_drafts=correct_len,
+        simulated_acc_len_rng=simulated_acc_len_generator(1234),
+        block_verification=True,
+    )
+    # Whatever SGLang's base keeps under its private names is not what is read.
+    for name in ("_tp_sync", "_block_verification", "_simulated_num_correct_drafts"):
+        setattr(executor, name, object())
+    seen = {}
+    monkeypatch.setattr(
+        accept_mod, "accept_draft_tokens", lambda **kw: seen.update(kw) or (1, 2, 3)
+    )
+    monkeypatch.setattr(
+        accept_mod, "build_block_accept", lambda **kw: seen.update(kw) or "accept"
+    )
+    out = executor.accept_and_finalize(
+        folded_accept=False,
+        bs=BS,
+        verify_ids_2d=None,
+        target_logits=None,
+        draft_block=None,
+        sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
+        draft_input=None,
+        layout=None,
+        prefix_lens=None,
+        draft_tokens=None,
+    )
+    assert out == "accept"
+    assert seen["tp_sync"] is tp_sync
+    assert seen["block_verification"] is True
+    assert seen["simulated_num_correct_drafts"] is correct_len
 
 
 if __name__ == "__main__":

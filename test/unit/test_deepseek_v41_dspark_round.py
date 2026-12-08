@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""CPU checks of the round: what it declines, its phase order, its construction."""
+"""CPU checks of the round: what it declines and serves, its phase order, its
+construction."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -12,6 +13,9 @@ import torch
 host = pytest.importorskip("sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding")
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime
@@ -19,6 +23,7 @@ from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
     DraftGraphRunner,
     RoundGate,
     TargetGraphRunner,
+    bind,
 )
 
 
@@ -46,7 +51,6 @@ def _runtime():
     obj._batch_sizes = frozenset({1, 2})
     obj._build_refusal = ""
     obj._declines = set()
-    obj._binding = host.DSparkBinding(NS(), frozenset())
     obj._deferred_draft_kv = None
     obj._gate = RoundGate()
     return obj
@@ -58,12 +62,6 @@ def _runtime():
         dict(bs=3),
         dict(mode=ForwardMode.IDLE),
         dict(mode=ForwardMode.EXTEND),
-        dict(has_grammar=True),
-        dict(return_logprob=True),
-        dict(facts=SamplingFacts(logit_bias=True)),
-        dict(facts=SamplingFacts(need_top_p=True)),
-        dict(facts=SamplingFacts(seeded=True)),
-        dict(facts=SamplingFacts(any_greedy=True)),
     ],
 )
 def test_decline_precedes_rng_mutation_and_phases(monkeypatch, changes):
@@ -78,6 +76,33 @@ def test_decline_precedes_rng_mutation_and_phases(monkeypatch, changes):
     assert torch.equal(torch.get_rng_state(), before)
     assert not obj._gate.open and obj._gate.id == 0
     obj._round.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(facts=SamplingFacts(any_greedy=True)),
+        dict(facts=SamplingFacts(need_top_p=True)),
+        dict(facts=SamplingFacts(need_top_k=True, need_min_p=True)),
+        dict(facts=SamplingFacts(logit_bias=True)),
+        dict(facts=SamplingFacts(grammar=True), has_grammar=True),
+        dict(facts=SamplingFacts(seeded=True)),
+        dict(return_logprob=True),
+    ],
+)
+def test_no_sampling_request_takes_the_round_off_its_graphs(monkeypatch, changes):
+    """What the graph accept cannot take runs eager inside the round, as in SGLang's
+    round on main; the draft and the verify still replay."""
+    obj = _runtime()
+    runners = [
+        object.__new__(bind(cls, gate=obj._gate))
+        for cls in (DraftGraphRunner, TargetGraphRunner)
+    ]
+    monkeypatch.setattr(DecodeCudaGraphRunner, "can_run_graph", lambda self, fb: True)
+    obj._round = lambda batch, *, on_publish: [r.can_run_graph(batch) for r in runners]
+    batch = _batch(**changes)
+    assert obj.decode_round(batch, on_publish=None) == [True, True]
+    assert not any(r.can_run_graph(batch) for r in runners)
 
 
 def test_the_gate_is_open_only_while_a_served_round_runs():
@@ -100,17 +125,24 @@ def test_the_gate_is_open_only_while_a_served_round_runs():
 
 
 @pytest.mark.parametrize(
-    "path, first_row_only, simulated_greedy",
+    "path, first_row_only, simulated_greedy, asks",
     [
-        ("eager", False, False),
-        ("eager", True, False),
-        ("folded", False, False),
-        ("region", False, False),
-        ("eager", False, True),
+        ("eager", False, False, {}),
+        ("eager", True, False, {}),
+        ("folded", False, False, {}),
+        ("region", False, False, {}),
+        ("eager", False, True, {}),
+        # Both graphs replay and the accept runs eager.
+        ("replayed", False, False, dict(facts=SamplingFacts(any_greedy=True))),
+        ("replayed", False, False, dict(facts=SamplingFacts(need_top_p=True))),
+        ("replayed", True, False, {}),
+        # Neither a seed nor logprobs takes the accept out of its graph.
+        ("region", False, False, dict(facts=SamplingFacts(seeded=True))),
+        ("folded", False, False, dict(return_logprob=True)),
     ],
 )
 def test_verify_step_commits_round_data(
-    monkeypatch, path, first_row_only, simulated_greedy
+    monkeypatch, path, first_row_only, simulated_greedy, asks
 ):
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
@@ -130,6 +162,7 @@ def test_verify_step_commits_round_data(
             return logits
 
     obj = _runtime()
+    graph_accept = path in ("folded", "region")
     bs, width = 2, 3
     candidates = torch.tensor([[10, 11, 12], [20, 21, 22]])
     lens = torch.tensor([5, 7])
@@ -179,6 +212,11 @@ def test_verify_step_commits_round_data(
         batch.sampling_info.custom_logit_processors = [
             ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
         ]
+    if "facts" in asks:
+        batch.sampling_info.facts = asks["facts"]
+    batch.return_logprob = asks.get("return_logprob", False)
+    logprobs = Mock()
+    monkeypatch.setattr(BlockAccept, "compute_logprobs", logprobs)
     events = []
     pending_ids = [[7, 8], [9]]
     barrier = Mock(return_value=dict(zip(batch.reqs, pending_ids)))
@@ -249,7 +287,7 @@ def test_verify_step_commits_round_data(
         folds_static_commit=False,
         folds_engram_commit=False,
         future_relay=NS(adopted=True),
-        begin_static_step=lambda *a: None,
+        begin_static_step=Mock(),
         begin_sim_bonus=lambda *a: None,
         read_block_accept_lens=lambda *a: None,
     )
@@ -269,6 +307,7 @@ def test_verify_step_commits_round_data(
             ["watermark", "host_tree"] if first_row_only else ["watermark"]
         )
         events.append("target")
+        assert obj._gate.open
         return NS(logits_output=logits, can_run_cuda_graph=path != "eager")
 
     def commit_hidden(**kw):
@@ -291,7 +330,7 @@ def test_verify_step_commits_round_data(
 
     def publish(new_seq_lens, **kw):
         # A graph accept publishes through the relay the verify graph scattered into.
-        if path != "eager":
+        if graph_accept:
             assert epilogue.future_relay.published_seq_lens is new_seq_lens
         published.update(seq=new_seq_lens.clone())
 
@@ -313,7 +352,11 @@ def test_verify_step_commits_round_data(
     monkeypatch.setattr(
         runtime.SpeculativeSamplingMaskCapture, "from_logits", lambda *a, **kw: None
     )
-    result = obj._round(batch, on_publish=publish)
+    result = obj.decode_round(batch, on_publish=publish)
+    assert not obj._gate.open
+    # Only an all-greedy step without a logits stage accepts in the verify graph.
+    epilogue.begin_static_step.assert_called_once_with(bs, path == "folded")
+    assert logprobs.call_count == int(batch.return_logprob)
     assert barrier.call_count == int(first_row_only)
     expected_lens = torch.tensor([1, 1] if first_row_only else [2, 1])
     expected_seq = lens + expected_lens
@@ -324,8 +367,8 @@ def test_verify_step_commits_round_data(
     assert torch.equal(published["seq"], expected_seq)
     bonus = result.next_draft_input.bonus_tokens
     assert torch.equal(bonus.view(-1), expected_bonus)
-    assert obj.num_relayed_in_graph_steps == int(path != "eager")
-    if path != "eager":
+    assert obj.num_relayed_in_graph_steps == int(graph_accept)
+    if graph_accept:
         assert epilogue.future_relay.published_bonus is bonus
     assert torch.equal(committed_lens, expected_lens)
     assert torch.equal(engram_lens, expected_lens)
@@ -544,6 +587,8 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
     target, draft = obj.target_graph_runner, obj.draft_graph_runner
     assert issubclass(target, TargetGraphRunner) and target is not TargetGraphRunner
     assert issubclass(draft, DraftGraphRunner) and draft is not DraftGraphRunner
+    # Named for this package in a repr or a traceback, not for type()'s caller.
+    assert target.__module__ == draft.__module__ == TargetGraphRunner.__module__
     assert target.gate is draft.gate is obj._gate
     assert target.epilogue is obj._verify_epilogue
     assert target.accept_graph is obj._sampling_accept_graph

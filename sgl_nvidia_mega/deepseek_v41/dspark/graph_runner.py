@@ -47,7 +47,12 @@ EARLY_VARIANTS = frozenset({"candidate_unfiltered", "candidate_filtered"})
 def bind(runner_cls, **stores):
     """The class SGLang instantiates for one runtime: ``runner_cls`` with that
     runtime's round and stores as class members."""
-    return type(runner_cls.__name__, (runner_cls,), stores)
+    # Without it the class reports the module that called type(): abc.
+    return type(
+        runner_cls.__name__,
+        (runner_cls,),
+        {"__module__": runner_cls.__module__, **stores},
+    )
 
 
 class RoundGate:

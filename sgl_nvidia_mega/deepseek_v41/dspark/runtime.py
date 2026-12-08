@@ -70,7 +70,6 @@ class DSparkRuntime:
     draft_graph_runner = None
 
     def __init__(self, binding, built):
-        self._binding = binding
         pull = binding.pull
         self.device = pull("device")
         self.gamma = pull("gamma")
@@ -232,18 +231,11 @@ class DSparkRuntime:
         """Why the round runs SGLang's way, or ""; rank-uniform, before any launch."""
         if self._build_refusal:
             return self._build_refusal
-        sampling = self._binding.round_sampling(batch)
         if (
             batch.forward_mode != ForwardMode.DECODE
             or batch.batch_size() not in self._batch_sizes
-            # Mixed greedy and sampled rows, or a sampled truncation.
-            or (sampling.sampled and (sampling.greedy or sampling.truncates))
-            or sampling.edits_logits
-            or sampling.grammar
-            or sampling.seeded
-            or sampling.logprobs
         ):
-            return "the scheduler facts exceed the build's round capabilities"
+            return "no graph of the build serves the batch"
         return ""
 
     def decode_round(self, batch, *, on_publish):
@@ -877,29 +869,11 @@ SGLANG_READS = {
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
     "srt/speculative/ragged_verify.py": ("verify_lens",),
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
-        "pull",
-        "round_sampling",
-        "sampled",
-        "greedy",
-        "grammar",
-        "logprobs",
-        "edits_logits",
-        "truncates",
-        "seeded",
-    ),
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": ("pull",),
 }
 # sgl-project/sglang#54361 adds the binding file and the propose parameter; until
 # SGLang main has it, the contract test skips these reads, naming the change.
 SGLANG_REQUIRES = {
     "srt/speculative/dspark_components/dspark_draft.py:propose(before_forward)": "sglang#54361",
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:pull": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:round_sampling": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:sampled": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:greedy": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:grammar": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:logprobs": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:edits_logits": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:truncates": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:seeded": "sglang#54361",
 }

@@ -247,7 +247,7 @@ def test_uncaptured_glue_reads_the_registry_cache_location_storage(
 
         backend.init_forward_metadata_out_graph = prepare_metadata
 
-    runner._glue = NS(is_captured=lambda key: False, run=run)
+    runner._glue = NS(disabled=False, is_captured=lambda key: False, run=run)
     assert not runner._take_staged_inputs(
         fb, raw_bs=1, bs=2, is_ragged=False, glue_key=KEY
     )
@@ -266,6 +266,42 @@ def test_uncaptured_glue_reads_the_registry_cache_location_storage(
             runner._early_metadata[2].core_attn_metadata.swa_out_cache_loc,
             (static + 100).to(torch.int32),
         )
+
+
+@pytest.mark.parametrize("in_ci", [False, True])
+def test_the_target_glue_is_strict_only_in_ci(monkeypatch, in_ci):
+    glue = Mock()
+    monkeypatch.setattr(DecodeCudaGraphRunner, "__init__", lambda self, mr, **kw: None)
+    monkeypatch.setattr(graph_runner, "MetadataGlueGraph", glue)
+    cls = bind(
+        TargetGraphRunner,
+        gate=RoundGate(),
+        accept_graph=NS(release_static_io=Mock()),
+    )
+    with graph_runner.envs.SGLANG_IS_IN_CI.override(in_ci):
+        cls(NS(device="cpu"))
+    glue.assert_called_once_with("cpu", strict=in_ci)
+
+
+def test_a_glue_whose_capture_failed_keeps_the_prep_eager(monkeypatch):
+    """While serving a failed capture disables the glue, as in SGLang: later replays
+    run the prep eagerly and do not capture again."""
+    runner, backend, fb = _target(monkeypatch, variant="default")
+    backend.init_forward_metadata_out_graph = lambda fb_view: setattr(
+        backend, "forward_metadata", Snapshot()
+    )
+    runner._glue = NS(
+        disabled=True,
+        is_captured=lambda key: False,
+        run=Mock(side_effect=AssertionError("a disabled glue ran again")),
+    )
+    assert not runner._take_staged_inputs(
+        fb, raw_bs=2, bs=2, is_ragged=False, glue_key=KEY
+    )
+    _replay_prep(runner, fb, variant="default")
+    assert isinstance(backend.forward_metadata, Snapshot)
+    assert backend.forward_metadata is runner._builder.forward_metadata
+    runner.early.count_variant.assert_called_once_with("default", taken=False)
 
 
 def test_a_taken_early_stage_skips_only_its_four_slots(monkeypatch):
@@ -390,6 +426,25 @@ def test_sglangs_draft_forward_joins_the_deferred_kv_after_its_prep(monkeypatch,
     runner._run_in_graph_metadata_prep("backend", fb)
     assert order == ["deferred", "prep", "join"]
     deferred.capture_head_hook.assert_called_once_with(runner, fb)
+
+
+@pytest.mark.parametrize("unjoined", [True, False])
+def test_a_forked_prep_the_draft_forward_never_joined_fails_the_capture(
+    monkeypatch, unjoined
+):
+    built = NS(can_join_before_kv_write=True, widths=(6,))
+    runner, _, _ = _draft(monkeypatch, built, forks=True)
+    runner._fork.join = lambda: unjoined
+    runner.device_module = NS(is_current_stream_capturing=lambda: False)
+    stock_tail = Mock()
+    monkeypatch.setattr(DecodeCudaGraphRunner, "_run_capture_tail_hooks", stock_tail)
+    if unjoined:
+        with pytest.raises(RuntimeError, match="never joined"):
+            runner._run_capture_tail_hooks("out", "fb", 6)
+        stock_tail.assert_not_called()
+    else:
+        runner._run_capture_tail_hooks("out", "fb", 6)
+        stock_tail.assert_called_once_with("out", "fb", 6)
 
 
 @pytest.mark.parametrize(

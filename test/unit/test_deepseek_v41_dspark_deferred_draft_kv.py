@@ -253,6 +253,8 @@ class TestDeferredCommit(CustomTestCase):
         """Round N staged its rows; round N+1 is declined. The runtime writes them
         before it returns, except the rows of a request that left or was retracted,
         so SGLang's eager draft forward finds nothing pending."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
         from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import RoundGate
         from sgl_nvidia_mega.deepseek_v41.dspark.runtime import DSparkRuntime
 
@@ -272,7 +274,7 @@ class TestDeferredCommit(CustomTestCase):
         runtime._gate = RoundGate()
         runtime._round = lambda *a, **kw: self.fail("a declined round ran")
         # b finished after round N; c was retracted and readmitted.
-        batch = SimpleNamespace(reqs=[c, a])
+        batch = SimpleNamespace(reqs=[c, a], forward_mode=ForwardMode.DECODE)
         self.assertIsNone(runtime.decode_round(batch, on_publish=None))
 
         (store,) = injector.stores

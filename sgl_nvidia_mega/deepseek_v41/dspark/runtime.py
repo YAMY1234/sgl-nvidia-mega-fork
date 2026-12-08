@@ -246,6 +246,9 @@ class DSparkRuntime:
                 logger.info("DSpark round runs stock: %s", reason)
                 self._declines.add(reason)
             if self._deferred_draft_kv is not None:
+                # An idle batch names no requests and would drop every staged row;
+                # idle batches come only with attention DP, which builds no store.
+                assert batch.forward_mode == ForwardMode.DECODE
                 # SGLang's draft forward runs eager and writes none of the rows the
                 # last verify graph staged: write them first.
                 self._deferred_draft_kv.before_draft_forward(

@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from functools import partial
 
 import torch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_variants import Dsv41CandidateGraphVariants
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
@@ -186,7 +187,11 @@ class TargetGraphRunner(_RoundRunner):
         if self.early is not None:
             self.early.discard()
         self._glues = self._stages_early = self._took_staged = False
-        self._glue = MetadataGlueGraph(model_runner.device, strict=True)
+        # As in SGLang: a failed glue capture fails in CI and runs the prep eagerly
+        # while serving.
+        self._glue = MetadataGlueGraph(
+            model_runner.device, strict=envs.SGLANG_IS_IN_CI.get()
+        )
         self._builder = _MetadataBuilder(self)
         # Per batch size: the metadata its early variants' graphs were captured with.
         self._early_metadata: dict = {}
@@ -372,7 +377,11 @@ class TargetGraphRunner(_RoundRunner):
                 # fill_from just wrote, not the step's own tensor.
                 fb_view.out_cache_loc = self.buffers.out_cache_loc[:num_tokens]
             with _attention_variant_during_prep(attention_variant):
-                self._glue.run(self._builder, fb_view, glue_key)
+                if self._glue.disabled:
+                    # A capture failed while serving: the prep stays eager.
+                    self._builder.init_forward_metadata_out_graph(fb_view)
+                else:
+                    self._glue.run(self._builder, fb_view, glue_key)
         self.attn_backend.forward_metadata = self._builder.forward_metadata
         self.attn_backend.tail_forward_metadata = None
         if self._stages_early:
@@ -430,6 +439,13 @@ class DraftGraphRunner(_RoundRunner):
             # SGLang's draft forward has no join point: the stores overlap the prep only.
             self.deferred.join()
 
+    def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
+        if self._fork is not None and self._fork.join():
+            raise RuntimeError(
+                "the draft forward never joined its forked metadata prep"
+            )
+        super()._run_capture_tail_hooks(out, forward_batch, num_tokens)
+
 
 SGLANG_MOVED = {
     "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend.glue_target_verify_metadata": "1a7ad3e7d3cd6b28",
@@ -465,6 +481,7 @@ SGLANG_MOVED_TO = {
 SGLANG_READS = {
     "kernels/ops/attention/dsv4/__init__.py": ("plan_topk_v2",),
     "srt/arg_groups/fields/*.py": ("attn_cp_size", "debug_cuda_graph"),
+    "srt/environ.py": ("SGLANG_IS_IN_CI", "envs"),
     "srt/kernel_plugins/nvidia/binding.py": ("request_window",),
     "srt/layers/attention/base_attn_backend.py": (
         "attn_backend_list",
@@ -547,6 +564,7 @@ SGLANG_READS = {
     ),
     "srt/model_executor/runner/metadata_glue_graph.py": (
         "MetadataGlueGraph",
+        "disabled",
         "forward_metadata",
         "is_captured",
         "reinstall",

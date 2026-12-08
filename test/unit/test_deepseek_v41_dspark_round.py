@@ -78,6 +78,17 @@ def test_decline_precedes_rng_mutation_and_phases(monkeypatch, changes):
     obj._round.assert_not_called()
 
 
+def test_an_idle_batch_never_reaches_the_staged_draft_kv(monkeypatch):
+    """It names no requests, so every staged row would be dropped unwritten; idle
+    batches come only with attention DP, which builds no store."""
+    obj = _runtime()
+    obj._deferred_draft_kv = NS(before_draft_forward=Mock())
+    monkeypatch.setattr(runtime, "get_parallel", lambda: NS(tp_rank=0))
+    with pytest.raises(AssertionError):
+        obj.decode_round(_batch(mode=ForwardMode.IDLE, reqs=[]), on_publish=None)
+    obj._deferred_draft_kv.before_draft_forward.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "changes",
     [

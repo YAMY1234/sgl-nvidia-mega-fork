@@ -66,7 +66,7 @@ STOCK = "stock"
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+    "srt/model_executor/forward_mode.py": (
         "ForwardMode",
         "TARGET_VERIFY",
     ),

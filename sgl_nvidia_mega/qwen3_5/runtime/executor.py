@@ -44,7 +44,7 @@ from sgl_nvidia_mega.qwen3_5.runtime.state import StepState
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, and the BuiltMegakernel members SGLang reads
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py": (
         "Step",
         "mode",
         "rows",
@@ -62,9 +62,7 @@ SGLANG_READS = {
         "model",
     ),
     "srt/model_executor/forward_batch_info.py": ("mrope_positions", "forward_mode"),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "is_idle",
-    ),
+    "srt/model_executor/forward_mode.py": ("is_idle",),
     "srt/models/qwen3_5.py": (
         "Qwen3_5LinearDecoderLayer",
         '"_is_layer_to_capture"',
@@ -74,7 +72,7 @@ SGLANG_READS = {
         "get_global_expert_distribution_recorder",
         "with_current_layer",
     ),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "tokens_per_request",
         "mamba",
     ),

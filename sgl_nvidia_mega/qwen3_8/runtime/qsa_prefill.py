@@ -175,7 +175,7 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/__init__.py": (
         "is_in_breakable_cuda_graph",
     ),
-    "srt/utils/device.py|srt/utils/common.py": ("async_h2d", "is_sm100_supported"),
+    "srt/utils/device.py": ("async_h2d", "is_sm100_supported"),
     "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 

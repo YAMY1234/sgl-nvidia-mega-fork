@@ -109,9 +109,7 @@ SGLANG_READS = {
     ),
     "srt/layers/layer_boundary/residual/add_norm.py": ("is_plain_add",),
     "srt/layers/layernorm.py": ('"gemma_weight"',),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
-        "megakernel_agree",
-    ),
+    "srt/kernel_plugins/nvidia/binding.py": ("megakernel_agree",),
     "srt/runtime_context.py": ("get_parallel", '"tp_group"', "get_exec"),
     "srt/distributed/parallel_state.py": ("device_group", "world_size"),
     "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),

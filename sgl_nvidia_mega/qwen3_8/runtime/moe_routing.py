@@ -126,7 +126,7 @@ SGLANG_READS = {
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/environ.py": ("envs", "SGLANG_EXPERIMENTAL_LORA_OPTI"),
-    "srt/utils/triton_utils.py|srt/utils/common.py": ("next_power_of_2",),
+    "srt/utils/triton_utils.py": ("next_power_of_2",),
     "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
 

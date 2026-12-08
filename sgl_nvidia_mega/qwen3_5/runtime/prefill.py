@@ -42,9 +42,7 @@ SGLANG_READS = {
         "mm_inputs",
         "tensors",
     ),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "is_extend_without_speculative",
-    ),
+    "srt/model_executor/forward_mode.py": ("is_extend_without_speculative",),
     "srt/layers/logits_processor.py": (
         "next_token_logits",
         "hidden_states",

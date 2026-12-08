@@ -68,7 +68,7 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/__init__.py": (
         "is_in_breakable_cuda_graph",
     ),
-    "srt/utils/device.py|srt/utils/common.py": ("is_sm100_supported",),
+    "srt/utils/device.py": ("is_sm100_supported",),
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
     "srt/arg_groups/fields/spec.py": (
         "speculative_num_steps",

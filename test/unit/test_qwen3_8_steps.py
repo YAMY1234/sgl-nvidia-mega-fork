@@ -18,22 +18,16 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-pytest.importorskip(
-    "sglang.srt.kernel_plugins.nvidia.qwen_binding",
-    reason="this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)",
-)
-
-from sglang.srt.layers import hyperconnection  # noqa: E402
-from sglang.srt.layers.attention.qsa import qsa_indexer as sglang_indexer  # noqa: E402
-from sglang.srt.model_executor.runner_backend_utils import (  # noqa: E402
+from sglang.srt.layers import hyperconnection
+from sglang.srt.layers.attention.qsa import qsa_indexer as sglang_indexer
+from sglang.srt.model_executor.runner_backend_utils import (
     breakable_cuda_graph,
 )
-from sglang.srt.models import qwen2_moe, qwen3_5, qwen4_exp  # noqa: E402
+from sglang.srt.models import qwen2_moe, qwen3_5, qwen4_exp
 
-from sgl_nvidia_mega.qwen3_8.runtime import attention  # noqa: E402
-from sgl_nvidia_mega.qwen3_8.runtime import bf16_gemm_pins as bp  # noqa: E402
-from sgl_nvidia_mega.qwen3_8.runtime import moe, ple, qsa_indexer  # noqa: E402
+from sgl_nvidia_mega.qwen3_8.runtime import attention
+from sgl_nvidia_mega.qwen3_8.runtime import bf16_gemm_pins as bp
+from sgl_nvidia_mega.qwen3_8.runtime import moe, ple, qsa_indexer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_qwen3_5_steps import _log, _Stream  # noqa: E402

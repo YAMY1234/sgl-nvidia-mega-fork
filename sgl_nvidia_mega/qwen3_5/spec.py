@@ -10,8 +10,6 @@ launcher.
 
 from __future__ import annotations
 
-import importlib.util
-
 try:
     from sglang.kernels.plugin_kernels.nvidia.spec import (
         Feature,
@@ -32,16 +30,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_nvidia_mega.qwen3_5 import TEXT_CONFIG, runtime, topology
 from sgl_nvidia_mega.qwen3_5.plan import MAX_ROWS
 
-# The steps read the model's members through SGLang's Qwen binding
-# (sgl-project/sglang#56224); an SGLang without it refuses every configuration.
-QWEN_BINDING = "sglang.srt.kernel_plugins.nvidia.qwen_binding"
-NO_QWEN_BINDING = (
-    "this SGLang has no Qwen megakernel binding (kernel_plugins/nvidia/qwen_binding.py)"
-)
-
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/nvidia/spec.py": (
         "Feature",
         "SPECULATIVE_DECODING",
         "MULTI_NODE_TP",
@@ -81,7 +72,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": ("derive_attn_tp_size",),
     "srt/configs/qwen3_5.py": ("text_config",),
-    "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
+    "srt/kernel_plugins/nvidia/eagle_binding.py": (
         "EagleForwardView",
         "LinearPrefillView",
     ),
@@ -241,21 +232,17 @@ def text_config_reasons(hf_config) -> list[str]:
 
 def binding_reasons() -> list[str]:
     """[] when this SGLang has the EAGLE binding whose forward view the covered steps
-    read (``Step.view``, an ``EagleForwardView``) and the Qwen binding through which
-    they read the model's members."""
-    reasons = []
+    read (``Step.view``, an ``EagleForwardView``)."""
     try:
         from sglang.srt.kernel_plugins.nvidia.eagle_binding import (  # noqa: F401
             EagleForwardView,
         )
     except ImportError as e:
-        reasons.append(
+        return [
             f"this SGLang has no EAGLE forward view "
             f"(kernel_plugins/nvidia/eagle_binding.py: {e})"
-        )
-    if importlib.util.find_spec(QWEN_BINDING) is None:
-        reasons.append(NO_QWEN_BINDING)
-    return reasons
+        ]
+    return []
 
 
 def pd_reasons(cfg) -> list[str]:

@@ -151,9 +151,6 @@ def test_sglang_provides_what_the_plugin_reads(path):
         files = _files(pattern)
         if not files and pattern in optional:
             continue
-        if not files and pattern == QWEN_BINDING:
-            unchecked.append(f"{NO_QWEN_BINDING}: {_id(path)} reads {list(names)}")
-            continue
         if not files and all(f"{pattern}:{n}" in requires for n in names):
             unchecked += [
                 f"{_id(path)} reads {pattern}:{n}, which needs "
@@ -631,10 +628,8 @@ def test_the_dflash_binding_binds_and_guards_what_the_runtime_declares(path):
 
 # SGLang's Qwen binding (sglang.srt.kernel_plugins.nvidia.qwen_binding): the Qwen3.5
 # and Qwen3.8 steps read each member of SGLang's Qwen classes by key, through its
-# member and set_member. Against an SGLang without it their specs refuse every
-# configuration, and its reads and keys are skipped here.
+# member and set_member.
 QWEN_BINDING = "srt/kernel_plugins/nvidia/qwen_binding.py"
-NO_QWEN_BINDING = f"this SGLang has no Qwen megakernel binding ({QWEN_BINDING})"
 
 
 def _binding_keys(path: Path) -> dict:
@@ -664,8 +659,7 @@ def test_the_qwen_binding_names_every_key_the_steps_read(path):
         f"{_id(path)}: name each binding key literally (lines {dynamic})"
     )
     files = _files(QWEN_BINDING)
-    if not files:
-        pytest.skip(f"{NO_QWEN_BINDING}: {_id(path)}")
+    assert files, f"{_id(path)}: SGLang has no Qwen binding ({QWEN_BINDING})"
     unbound = set(keys) - _strings(_assigned(_tree(files[0]), "BINDINGS"))
     assert not unbound, f"{_id(path)}: SGLang's Qwen binding has no {sorted(unbound)}"
 

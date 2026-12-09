@@ -396,15 +396,34 @@ def test_verify_step_commits_round_data(
 
 
 @pytest.mark.parametrize(
-    "device, widths, reason",
+    "device, widths, setup, reason",
     [
-        ("cpu", (3, 6), "CUDA graphs are unavailable"),
-        ("cuda", (), "the target build covers none of the configured graph widths"),
+        ("cpu", (3, 6), {}, "CUDA graphs are unavailable"),
+        (
+            "cuda",
+            (),
+            {},
+            "the target build covers none of the configured graph widths",
+        ),
+        # Each setup below declines a build that covers every graph width.
+        ("cuda", (3, 6), {"mode_value": "compact"}, "verify is not static"),
+        (
+            "cuda",
+            (3, 6),
+            {"attn_dp_enabled": True},
+            "attention DP owns different local batches",
+        ),
+        (
+            "cuda",
+            (3, 6),
+            {"pp_size": 2},
+            "pipeline parallelism owns multiple stages",
+        ),
     ],
 )
 @pytest.mark.parametrize("simulate", [False, True])
 def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
-    monkeypatch, device, widths, reason, simulate
+    monkeypatch, device, widths, setup, reason, simulate
 ):
     names = runtime.DSPARK_BINDINGS
     scalar = torch.zeros(1, dtype=torch.int64) if simulate else None
@@ -422,7 +441,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _kv_injector=object(),
         _tp_sync=object(),
         _draft_context=nullcontext,
-        _verify_planner=NS(mode_value="static"),
+        _verify_planner=NS(mode_value=setup.get("mode_value", "static")),
         _observers=object(),
         _observe_acceptance=lambda **kw: None,
         _commit_target_mamba_states_after_verify=lambda **kw: None,
@@ -431,9 +450,12 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
     )
-    monkeypatch.setattr(
-        runtime, "get_parallel", lambda: NS(attn_dp_enabled=False, pp_size=1, tp_rank=0)
+    parallel = NS(
+        attn_dp_enabled=setup.get("attn_dp_enabled", False),
+        pp_size=setup.get("pp_size", 1),
+        tp_rank=0,
     )
+    monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
     monkeypatch.setattr(
         runtime,
         "get_exec",

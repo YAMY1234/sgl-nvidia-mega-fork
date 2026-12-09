@@ -3,8 +3,9 @@
 """The Qwen3.8 executor's step code on CPU, against SGLang's own forward on stubbed
 modules (the same ops in the same order, with the same arguments, and the same
 result): the QSA attention step and its QKV + gate projection, the indexer's Q / K
-projection, the HC mixes, the MoE router and shared expert, and the PLE layer, each
-with the BF16 pins routed (their GEMMs stand in as the module calls they replace).
+projection, the HC mixes, the GDN input projection, the LM head, the MoE router and
+shared expert, and the PLE layer, each with the BF16 pins routed (their GEMMs stand in
+as the module calls they replace).
 
 SGLang's modules are the installed ones, so a change to the code these steps split
 fails here on CPU; the GPU parity test (test_every_covered_step_is_bitwise) runs the
@@ -18,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.srt.layers import hyperconnection
+from sglang.srt.layers import hyperconnection, logits_processor
 from sglang.srt.layers.attention.qsa import qsa_indexer as sglang_indexer
 from sglang.srt.model_executor.runner_backend_utils import (
     breakable_cuda_graph,
@@ -43,7 +44,10 @@ def pinned():
     with (
         patch.dict(
             sys.modules,
-            {m.__name__: m for m in (breakable_cuda_graph, qwen2_moe, qwen4_exp)},
+            {
+                m.__name__: m
+                for m in (breakable_cuda_graph, logits_processor, qwen2_moe, qwen4_exp)
+            },
         ),
         patch.object(bp, "_routed", True),
         patch.object(bp, "linear", lambda module, x: module(x)[0]),
@@ -345,6 +349,153 @@ def test_the_pinned_layer_reads_are_sglangs(with_ple, with_norms):
 
     for read in ("attn_mix", "ffn_mix"):
         _same(lambda: run("sglang", read), lambda: run("plugin", read))
+
+
+# ------------------------------------------------------------ GDN input projection
+
+
+def _gdn(log, packed):
+    gdn = qwen3_5.Qwen3_5GatedDeltaNet.__new__(qwen3_5.Qwen3_5GatedDeltaNet)
+    torch.nn.Module.__init__(gdn)
+    weight = None
+    if packed:  # qkvz rows 0-5, ba rows 6-7
+        weight = (torch.arange(32.0).reshape(8, 4) / 8).to(torch.bfloat16)
+        log.known.update(weight=weight)
+    gdn.__dict__.update(
+        _fused_in_proj_weight=weight,
+        _fused_in_proj_qkvz_width=6,
+        alt_stream=None,
+        _fused_input_proj_cpu_enabled=SimpleNamespace(value=False),
+        in_proj_qkvz=_fn(log, "in_proj_qkvz", lambda x: (x.repeat(1, 2)[:, :6], None)),
+        in_proj_ba=_fn(log, "in_proj_ba", lambda x: (x[:, :2] * 2, None)),
+    )
+    return gdn
+
+
+@pytest.mark.parametrize(
+    "rows, dtype, packed",
+    [
+        (6, torch.bfloat16, True),
+        (1024, torch.bfloat16, True),
+        (1025, torch.bfloat16, True),
+        (6, torch.float32, True),
+        (6, torch.bfloat16, False),
+    ],
+)
+def test_the_pinned_in_proj_is_sglangs_cuda_packed_branch(rows, dtype, packed):
+    """``in_proj`` against ``Qwen3_5GatedDeltaNet._forward_input_proj``: in its CUDA
+    packed branch (a packed weight, BF16, at most 1024 rows) the pinned GEMM stands in
+    as its ``bf16_gemm_dispatch``; elsewhere both run the two projections."""
+
+    def gemm(x, weight, bias):
+        return x @ weight.T
+
+    def run(which):
+        x = (torch.arange(rows * 4.0).reshape(rows, 4) / 64).to(dtype)
+        log = _log(x=x)
+        gdn = _gdn(log, packed)
+        dispatch = _fn(log, "bf16_gemm_dispatch", gemm)
+        if which == "sglang":
+            with patch.object(qwen3_5, "bf16_gemm_dispatch", dispatch):
+                out = qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj(gdn, x)
+        else:
+            with (
+                patch.object(bp, "_dispatch", lambda x, w: dispatch(x, w, None)),
+                # SGLang's own dispatch has no pins: a packed call must not reach it
+                patch.object(
+                    qwen3_5, "bf16_gemm_dispatch", _fn(log, "unpinned_dispatch", gemm)
+                ),
+            ):
+                out = bp.in_proj(gdn, x)
+        return log, [(t.tolist(), t.dtype) for t in out]
+
+    log = _same(lambda: run("sglang"), lambda: run("plugin"))
+    branch = packed and dtype == torch.bfloat16 and rows <= 1024
+    assert [e[0] for e in log] == (
+        ["bf16_gemm_dispatch"] if branch else ["in_proj_qkvz", "in_proj_ba"]
+    )
+
+
+# ------------------------------------------------------------------- LM head
+
+_matmul = torch.matmul
+
+
+def _processor(fp32_output):
+    processor = logits_processor.LogitsProcessor.__new__(
+        logits_processor.LogitsProcessor
+    )
+    torch.nn.Module.__init__(processor)
+    processor.__dict__.update(
+        use_fp32_lm_head=False,
+        use_fp32_lm_head_output=fp32_output,
+        rl_on_policy_target=None,
+    )
+    return processor
+
+
+@pytest.mark.parametrize(
+    "out_rows, out_dtype, fp32_output",
+    [
+        (None, None, False),
+        (6, torch.bfloat16, False),
+        (5, torch.bfloat16, False),  # another shape: not written
+        (6, torch.float32, False),  # another dtype: not written
+        (None, None, True),  # FP32 logits: SGLang's FP32 branch, not the plain one
+    ],
+)
+def test_the_pinned_lm_head_is_sglangs_plain_bf16_branch(
+    out_rows, out_dtype, fp32_output
+):
+    """``logits_processor``'s view against ``LogitsProcessor._compute_lm_head``: in its
+    plain BF16 branch the pinned GEMM stands in as the branch's matmul, with the
+    logits buffer where the branch writes it."""
+
+    def run(which):
+        g = torch.Generator().manual_seed(17)
+        hidden = torch.randn(6, 4, generator=g).to(torch.bfloat16)
+        lm_head = SimpleNamespace(
+            weight=torch.randn(12, 4, generator=g).to(torch.bfloat16)
+        )
+        log = _log(hidden=hidden, weight=lm_head.weight)
+        out = None
+        if out_rows is not None:
+            out = torch.zeros(out_rows, 12, dtype=out_dtype)
+            log.known.update(out=out)
+        processor = _processor(fp32_output)
+        matmul = _fn(log, "matmul", _matmul)
+
+        def pin(x, weight, stock, out=None):
+            if out is None:
+                return matmul(x, weight.T)
+            return matmul(x, weight.T, out=out)
+
+        if which == "plugin":
+            # SGLang's own matmul has no pins: the plain branch must not reach it
+            matmul_in_sglang = _fn(log, "unpinned_matmul", _matmul)
+        else:
+            matmul_in_sglang = matmul
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda t: True)),
+            patch.object(torch, "matmul", matmul_in_sglang),
+            patch.object(
+                torch, "mm", _fn(log, "mm", lambda a, b, **kw: a.float() @ b.float())
+            ),
+            patch.object(bp, "gemm", pin),
+            patch.object(bp, "_logits_views", {}),
+        ):
+            if which == "sglang":
+                logits = logits_processor.LogitsProcessor._compute_lm_head(
+                    processor, hidden, lm_head, out=out
+                )
+            else:
+                logits = bp.logits_processor(processor)._compute_lm_head(
+                    hidden, lm_head, out=out
+                )
+        return log, (logits.tolist(), logits.dtype)
+
+    log = _same(lambda: run("sglang"), lambda: run("plugin"))
+    assert [e[0] for e in log] == ["mm" if fp32_output else "matmul"]
 
 
 # ----------------------------------------------------------------------- MoE

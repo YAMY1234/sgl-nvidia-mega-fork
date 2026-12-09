@@ -97,6 +97,50 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
     assert bool((results[True][1] > 0).all())
 
 
+def test_sglang_capture_hook_runs_the_static_epilogue_override(monkeypatch):
+    """SGLang's capture_hook calls _static_epilogue by name: a static verify capture
+    runs this package's override, not SGLang's own epilogue."""
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    assert "capture_hook" not in vars(dspark_verify.VerifyEpilogue)
+    monkeypatch.setattr(dspark_verify, "engram_commit_history", _commit_reference)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    reached = []
+    override = vars(dspark_verify.VerifyEpilogue)["_static_epilogue"]
+
+    def spy(self, out, forward_batch):
+        reached.append((out, forward_batch))
+        override(self, out, forward_batch)
+
+    monkeypatch.setattr(dspark_verify.VerifyEpilogue, "_static_epilogue", spy)
+    bs, stride, vocab = 2, 3, 16
+    epi = _epilogue_for_accept(
+        fused=True, bs=bs, stride=stride, history=torch.zeros(4, 2, dtype=torch.int64)
+    )
+    fb = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        batch_size=bs,
+        input_ids=torch.zeros(bs * stride, dtype=torch.int64),
+        seq_lens=torch.tensor([5, 7]),
+        req_pool_indices=torch.tensor([1, 2]),
+        out_cache_loc=torch.zeros(bs * stride, dtype=torch.int64),
+        positions=torch.zeros(bs * stride, dtype=torch.int64),
+    )
+    out = LogitsProcessorOutput(
+        next_token_logits=torch.randn(bs * stride, vocab),
+        hidden_states=torch.zeros(bs * stride, 4),
+    )
+    runner = SimpleNamespace(
+        model_runner=SimpleNamespace(is_draft_worker=False), ragged_verify_mode=False
+    )
+    epi.capture_hook(runner, out, fb, bs * stride)
+    assert len(reached) == 1 and reached[0][0] is out and reached[0][1] is fb
+    # The override's fused accept tail wrote the block accept lengths.
+    assert bool((epi.block_accept_lens_buf > 0).all())
+
+
 class TestInGraphBlockAcceptLens(unittest.TestCase):
     """The in-graph accept's block_accept_lens equals the worker's eager
     commit_lens + cap_trim_lens."""

@@ -494,6 +494,10 @@ SGLANG_READS = {
     ),
     "srt/speculative/dspark_components/dspark_verify.py": (
         "DsparkVerifyEpilogue",
+        # Overridden here; SGLang's capture_hook and __call__ call them by name.
+        "_accept",
+        "_static_epilogue",
+        "capture_hook",
         "_draft_folds_static_commit",
         "_sim_bonus_args",
         "_simulated_rows",

@@ -52,7 +52,11 @@ SGLANG_READS = {
         "format_is_standard",
         "empty_topk_output",
     ),
-    "srt/layers/moe/fused_moe_triton/layer.py": ("forward_deferred_finalize",),
+    "srt/layers/moe/fused_moe_triton/layer.py": (
+        "forward_deferred_finalize",
+        "moe_runner_config",
+    ),
+    "srt/layers/moe/moe_runner/base.py": ("inplace",),
     "srt/layers/moe/utils.py": ("sum_post_experts_output",),
     "srt/layers/layer_boundary/fusions/moe_finalize.py": (
         "MoeDeferredFinalize",
@@ -79,7 +83,7 @@ SGLANG_MIRRORS = {
         "80c4b54b62df6e29",
         "c5771a8dc2275b07",
     ),
-    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": "afae959064cc8cd7",
+    "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": "560f51e4dc981b23",
     "srt/models/qwen2_moe.py:Qwen2MoeSparseMoeBlock._forward_router_experts": "251e3d343aec92fe",
 }
 
@@ -283,11 +287,13 @@ def _dual_stream(mlp, x, use_fused_gate: bool, defer: bool, st):
                     shared = mlp._gate_shared_output_out_of_place(x, shared)
         current.wait_stream(mlp.alt_stream)
         return routed, shared
-    shared = (
-        mlp._forward_shared_experts(x.clone(), apply_gate=not use_fused_gate)
-        if mlp.shared_expert is not None
-        else None
-    )
+    shared = None
+    if mlp.shared_expert is not None:
+        # a copy only for in-place routed experts (on CUDA these are always a FusedMoE)
+        shared_input = x.clone() if mlp.experts.moe_runner_config.inplace else x
+        shared = mlp._forward_shared_experts(
+            shared_input, apply_gate=not use_fused_gate
+        )
     with torch.cuda.stream(mlp.alt_stream):
         routed = _router_experts(mlp, x, False, st)
     current.wait_stream(mlp.alt_stream)

@@ -153,7 +153,7 @@ class _Callable:
         return self._fn(*args, **kwargs)
 
 
-def _moe_block(log, x, *, alt_stream=True, shared=True, deferred_ok=True):
+def _moe_block(log, x, *, alt_stream=True, shared=True, deferred_ok=True, inplace=True):
     """A Qwen2MoeSparseMoeBlock whose gate, top-k, experts and shared expert log."""
     mlp = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
     torch.nn.Module.__init__(mlp)
@@ -164,6 +164,7 @@ def _moe_block(log, x, *, alt_stream=True, shared=True, deferred_ok=True):
         log.op("experts", routed),
         supports_deferred_finalize=deferred_ok,
         forward_deferred_finalize=log.op("experts_deferred", "routed_d"),
+        moe_runner_config=SimpleNamespace(inplace=inplace),
     )
     mlp.__dict__.update(
         alt_stream=_Stream("alt", log) if alt_stream else None,
@@ -239,12 +240,13 @@ _NO_A2A = {
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize("alt_stream", [False, True])
-def test_the_moe_step_issues_what_sglang_issues(capture, defer, alt_stream):
+@pytest.mark.parametrize("inplace", [True, False])
+def test_the_moe_step_issues_what_sglang_issues(capture, defer, alt_stream, inplace):
     runs = []
     for which in ("sglang", "plugin"):
         x = torch.zeros(7, 4)
         log = _log(x=x)
-        mlp = _moe_block(log, x, alt_stream=alt_stream)
+        mlp = _moe_block(log, x, alt_stream=alt_stream, inplace=inplace)
         with _streams(log, capture), _moe_kernels(log):
             if which == "sglang":
                 out = mlp.forward(x, None, defer_finalize=defer)
@@ -254,6 +256,10 @@ def test_the_moe_step_issues_what_sglang_issues(capture, defer, alt_stream):
     (want_log, want), (got_log, got) = runs
     assert got_log == want_log
     assert want == got if not isinstance(want, torch.Tensor) else torch.equal(want, got)
+    if capture and alt_stream and not defer:
+        # the dual stream copies the shared expert's input for in-place experts only
+        shared = next(entry[2] for entry in want_log if entry[0] == "shared")
+        assert shared == (("?(7, 4)",) if inplace else ("x(7, 4)",))
 
 
 @pytest.mark.parametrize("capture", [False, True])

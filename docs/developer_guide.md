@@ -42,7 +42,7 @@ def register() -> None:
     ...  # model setup and optional hooks
 ```
 
-The example shows the DeepSeek entries; `SPECS` also registers the other supported models. The current entry point tries the public spec path first and supports older SGLang versions through the previous `sglang.srt.megakernels.spec` path. If neither interface can be imported, it logs a warning. Spec modules are imported lazily, only on a server started with `--enable-nvidia-megakernel`.
+The example shows the DeepSeek entries; `SPECS` also registers the other supported models. `register()` imports `sglang.kernels.plugin_kernels.nvidia.spec`. Spec modules are imported lazily, only on a server started with `--enable-nvidia-megakernel`.
 
 ### Argument resolution: before the weights load
 
@@ -128,7 +128,7 @@ The plugin reads SGLang by name, so a rename upstream must fail a test here, not
 
   ```python
   SGLANG_READS = {
-      "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step", "mode", "rows", "widths", "plan", "forward"),
+      "kernels/plugin_kernels/nvidia/spec.py": ("Step", "mode", "rows", "widths", "plan", "forward"),
       "srt/models/deepseek_v4.py": ("model", "start_layer", "end_layer", "layers"),
   }
   ```
@@ -136,11 +136,10 @@ The plugin reads SGLang by name, so a rename upstream must fail a test here, not
 - **[`test/unit/test_contract.py`](../test/unit/test_contract.py)** checks, statically against the installed SGLang:
   - that every SGLang import is declared;
   - that SGLang still provides every declared name;
-  - that the hook targets resolve;
   - that the tolerated lists in `binding.py` are the ones pinned here;
   - that every `ForwardView` / `KvPoolView` callable a module declares is on the tolerated list.
 
-  Run it against the SGLang revision used by `.github/workflows/unit-test.yml`, and against other supported versions when changing compatibility. Alternative file paths are listed newest first, separated by `|`.
+  CI runs it against SGLang `main` (`.github/workflows/unit-test.yml`).
 
 ### Draft sampler
 
@@ -227,6 +226,7 @@ sgl_nvidia_mega/<model>/
    - E2E accuracy and performance comparisons with native SGLang, following [the comparison protocol](../AGENTS.md#the-comparison-protocol);
    - its tolerance in `Numerics`;
    - unit tests for where it serves and where it declines.
+5. **Add the rest in the same PR.** [Branch, checks and pull request](../AGENTS.md#branch-checks-and-pull-request) lists what a new model adds: its E2E tests and its entry in `test/e2e/ci_models.yaml` (without the entry, GPU CI never runs those tests), its page in `docs/models/`, one row in the README's supported-models table, and one line in `.github/CODEOWNERS` naming its owner.
 
 ### Test tiers
 

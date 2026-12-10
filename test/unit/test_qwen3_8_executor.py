@@ -1785,7 +1785,7 @@ def _draft_lm():
 
     def forward(input_ids, positions, forward_batch, inputs_embeds=None):
         lm.calls.append((input_ids, positions, forward_batch, inputs_embeds))
-        return "hidden", "hc"
+        return "hidden", "hc", []
 
     lm.model.forward = forward
     return lm
@@ -1895,9 +1895,9 @@ class TestPrefillBody(unittest.TestCase):
         for breakable in (False, True):
             _STATE["breakable"] = breakable
             out = ex.forward_body(step, None, None, "pos", fb, inputs_embeds="slot")
-            self.assertEqual(out, ("h", "hc"))  # Qwen4ExpModel.forward's pair
+            self.assertEqual(out, ("h", "hc", []))  # Qwen4ExpModel.forward's triple
             out = ex.forward_body(step, None, fb.input_ids, "pos", fb, "streams")
-            self.assertEqual(out, ("h", "hc"))
+            self.assertEqual(out, ("h", "hc", []))
         self.assertEqual(
             seen,
             [

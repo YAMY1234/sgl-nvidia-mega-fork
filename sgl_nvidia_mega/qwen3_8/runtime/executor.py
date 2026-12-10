@@ -126,9 +126,12 @@ SGLANG_READS = {
 }
 
 # The SGLang functions whose body this executor mirrors, by the digest of their code
-# (test/unit/test_contract.py recomputes them on the installed SGLang). Filled in from
-# the pinned SGLang revision by test/unit/test_contract.py --update.
-SGLANG_MIRRORS = {}
+# (test/unit/test_contract.py recomputes them on the installed SGLang)
+SGLANG_MIRRORS = {
+    # sgl-project/sglang#55681: the layer module returns (hidden, hc, aux), which
+    # forward_body and _draft follow
+    "srt/models/qwen4_exp_mtp.py:Qwen4ExpForCausalLMMTP.forward": "931a416008d2ab0d",
+}
 
 
 class Qwen3_8Executor:
@@ -345,7 +348,7 @@ class Qwen3_8Executor:
         the layer loop on ``input_embeds`` (a capture's static slot); sets
         ``last_hc_hidden_states`` and returns the mixed hidden rows. The draft's:
         ``Qwen4ExpModel.forward`` on the MTP streams (``inputs_embeds``), returning
-        the mixed hidden rows and the HC streams."""
+        the mixed hidden rows, the HC streams and no auxiliary hidden states."""
         from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
             is_in_breakable_cuda_graph,
         )
@@ -375,7 +378,7 @@ class Qwen3_8Executor:
         if st.graph:
             self.engagement.end(step.mode, step.rows)
         if self.draft:
-            return hidden, hc_hidden
+            return hidden, hc_hidden, []
         m.last_hc_hidden_states = hc_hidden
         return hidden
 
@@ -563,7 +566,7 @@ class Qwen3_8Executor:
             if self.prefill_graph and st.step.mode == "prefill":
                 # Through the attribute, as _target: SGLang's body dispatch, or a
                 # breakable prefill graph's replay of the captured body.
-                hidden, hc_hidden = lm.model.forward(
+                hidden, hc_hidden, _ = lm.model.forward(
                     st.input_ids, st.positions, fb, streams
                 )
                 if is_in_breakable_cuda_graph():

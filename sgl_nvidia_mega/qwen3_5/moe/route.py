@@ -66,7 +66,7 @@ SGLANG_READS = {
         "down_proj",
         "act_fn",
     ),
-    "srt/layers/quantization/silu_fp4_quant_fusion.py": (
+    "srt/layers/quantization/silu_fp4_quant_fusion.py|srt/models/utils.py": (
         "can_run_silu_fp4_quant_fusion",
         "silu_and_mul_fp4_quant",
     ),
@@ -413,10 +413,19 @@ def shared_unsupported(mlp) -> str:
 def shared_expert_tail(expert, gate_up: torch.Tensor) -> torch.Tensor:
     """``Qwen2MoeMLP.forward`` after its gate_up projection."""
     from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
-    from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
-        can_run_silu_fp4_quant_fusion,
-        silu_and_mul_fp4_quant,
-    )
+
+    try:
+        from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+            can_run_silu_fp4_quant_fusion,
+            silu_and_mul_fp4_quant,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name != "sglang.srt.layers.quantization.silu_fp4_quant_fusion":
+            raise
+        from sglang.srt.models.utils import (
+            can_run_silu_fp4_quant_fusion,
+            silu_and_mul_fp4_quant,
+        )
 
     if can_run_silu_fp4_quant_fusion(expert, gate_up):
         x, _ = member(expert, "mlp.down_proj")(silu_and_mul_fp4_quant(expert, gate_up))

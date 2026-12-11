@@ -1203,7 +1203,7 @@ class TestQsaPoolFp8(unittest.TestCase):
             self.assertEqual(ex.qsa_union, None if reason else "kernels")
 
     def test_pools_are_checked_at_the_first_verify_or_draft_extend(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         for draft, modes, first in (
             (False, ("decode", "target_verify", "target_verify"), 1),
@@ -1672,7 +1672,7 @@ class TestOwnUcache(unittest.TestCase):
 
     def test_binding_protocols(self):
         try:
-            from sglang.kernels.plugin_kernels.nvidia.spec import (
+            from sgl_nvidia_mega._sglang_spec import (
                 SupportsRecurrentCommit,
                 SupportsStateSlotReset,
             )
@@ -1883,7 +1883,7 @@ class TestPrefillBody(unittest.TestCase):
         self.assertIsNone(self.body(target, _Mode.EXTEND, 8, inputs_embeds="slot"))
 
     def test_draft_forward_body_returns_the_streams(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         ex = _executor(draft=True)
         ex.prefill_graph = True
@@ -1917,7 +1917,7 @@ class TestPrefillBody(unittest.TestCase):
     def test_draft_capture_logs_its_engagement(self):
         from unittest import mock
 
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         ex = _executor(draft=True)
         ex.prefill_graph = True
@@ -1950,7 +1950,7 @@ class TestPrefillBody(unittest.TestCase):
     def run_draft(self, ex, mode=_Mode.EXTEND, breakable=False):
         from unittest import mock
 
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         logits = types.ModuleType("sglang.srt.layers.logits_processor")
         logits.LogitsProcessorOutput = _LogitsOutput
@@ -2096,7 +2096,7 @@ class TestPrefillBody(unittest.TestCase):
     def run_prefill(self, ex, breakable=False):
         from unittest import mock
 
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         logits = types.ModuleType("sglang.srt.layers.logits_processor")
         logits.LogitsProcessorOutput = _LogitsOutput
@@ -2132,7 +2132,7 @@ class TestPrefillBody(unittest.TestCase):
         )
 
     def test_forward_body_sets_the_streams(self):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
+        from sgl_nvidia_mega._sglang_spec import Step
 
         ex = _executor()
         ex.prefill_graph = True
@@ -2219,8 +2219,7 @@ class TestLayerLoopInGraph(unittest.TestCase):
         return call
 
     def run_loop(self, graph):
-        from sglang.kernels.plugin_kernels.nvidia.spec import Step
-
+        from sgl_nvidia_mega._sglang_spec import Step
         from sgl_nvidia_mega.qwen3_8.runtime.state import StepState
 
         layers = (_PleLayer("ple0"), _PleLayer("ple1"), _PleLayer(None))

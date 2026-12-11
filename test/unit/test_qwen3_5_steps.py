@@ -15,11 +15,10 @@ import pytest
 # any fake below replaces one of SGLang's Qwen modules.
 import sglang.srt.kernel_plugins.nvidia.qwen_binding  # noqa: F401
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
 from sglang.srt.models import qwen2_moe, qwen3_5
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega._sglang_spec import Step, load_spec
 from sgl_nvidia_mega.qwen3_5 import (
     attention,
     gdn,
@@ -61,6 +60,9 @@ class _CudaMeta:
         return SimpleNamespace(
             is_contiguous=lambda: self.transpose_contiguous,
         )
+
+
+registry = load_spec()
 
 
 @pytest.fixture(autouse=True)

@@ -56,7 +56,8 @@ def _layer_norm_fwd_1pass_kernel(
         if EARLY_DEPENDENTS:
             tl.extra.cuda.gdc_launch_dependents()
 
-    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    # int64: rows * stride overflows int32.
+    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
     group = tl.program_id(1)
     rows = row_start + tl.arange(0, ROWS_PER_BLOCK)
     cols = tl.arange(0, BLOCK_N)

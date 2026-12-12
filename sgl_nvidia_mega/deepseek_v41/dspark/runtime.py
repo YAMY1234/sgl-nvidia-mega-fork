@@ -53,7 +53,6 @@ logger = logging.getLogger(__name__)
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "f9c668c8a8ee06ea",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "677aed8688637f51",
@@ -718,7 +717,6 @@ class DSparkRuntime:
 
 
 SGLANG_MOVED_TO = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._forward_decode": "DSparkRuntime._round",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "DSparkRuntime._sampling_graph_eligible",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "DSparkRuntime._block_accept_lens",
     "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "DSparkRuntime._future_relay_in_graph",

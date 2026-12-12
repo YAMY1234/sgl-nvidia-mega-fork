@@ -427,7 +427,6 @@ def build_block_accept(
 
 
 SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "7ef8512f41c9b673",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "79684f4ec83752f5",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "e989047cad78728f",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
@@ -438,12 +437,10 @@ SGLANG_MOVED = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "5da2ef54f303b316",
     "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": "df30931aca9d3b9a",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "100435cc8658bc14",
 }
 
 
 SGLANG_MOVED_TO = {
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_epilogue": "VerifyEpilogue._static_epilogue",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "VerifyEpilogue.run_static",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "VerifyEpilogue._accept_static_greedy",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "VerifyEpilogue.engram_history",
@@ -454,7 +451,6 @@ SGLANG_MOVED_TO = {
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "VerifyEpilogue._accept",
     "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": "build_block_accept",
     "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "VerifyEpilogue._scatter_future_relay",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.__init__": "VerifyEpilogue.__init__",
 }
 
 SGLANG_READS = {

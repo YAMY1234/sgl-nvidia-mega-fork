@@ -6,9 +6,11 @@ the runner gating that keeps every other configuration and variant on the main p
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_variants import (
     DSV41_CANDIDATE_UNFILTERED,
 )
@@ -25,6 +27,25 @@ from sgl_nvidia_mega.deepseek_v41.dspark.early_verify_metadata import (
 
 KEY = (2, "TARGET_VERIFY", "TARGET_VERIFY", DSV41_CANDIDATE_UNFILTERED)
 HEAD = object()  # the head's event the side stream waits for
+
+
+@pytest.mark.parametrize("priority", [0, -1])
+def test_early_metadata_stream_uses_configured_priority(monkeypatch, priority):
+    device = torch.device("cuda")
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "Stream", stream)
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    with envs.SGLANG_PLB_STREAM_PRIORITY.override(priority):
+        early = EarlyVerifyMetadata(device=device, log_every=1)
+    stream.assert_called_once_with(device=device, priority=priority)
+    assert early._stream is stream.return_value
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_early_metadata_stream_carries_priority():
+    with envs.SGLANG_PLB_STREAM_PRIORITY.override(-1):
+        early = EarlyVerifyMetadata(device=torch.device("cuda"), log_every=1)
+    assert early._stream.priority == -1
 
 
 def _registry(device) -> CudaGraphBufferRegistry:

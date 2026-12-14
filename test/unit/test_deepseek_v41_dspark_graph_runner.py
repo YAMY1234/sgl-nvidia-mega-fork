@@ -14,9 +14,11 @@ import torch
 # sgl-project/sglang#54361 adds it, with the runner seams these tests drive.
 pytest.importorskip("sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding")
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 
 from sgl_nvidia_mega.deepseek_v41.dspark import graph_runner
 from sgl_nvidia_mega.deepseek_v41.dspark.graph_runner import (
@@ -266,6 +268,22 @@ def test_uncaptured_glue_reads_the_registry_cache_location_storage(
             runner._early_metadata[2].core_attn_metadata.swa_out_cache_loc,
             (static + 100).to(torch.int32),
         )
+
+
+def test_sglangs_glue_graph_runs_the_builders_prep(monkeypatch):
+    """SGLang's MetadataGlueGraph asks every backend it is handed, the builder
+    included, whether this forward mode's prep stays eager; its warm-ups then run
+    the builder's prep."""
+    runner, backend, fb = _target(monkeypatch, variant="default")
+    backend.init_forward_metadata_out_graph = lambda fb_view: setattr(
+        backend, "forward_metadata", Snapshot()
+    )
+    fb.forward_mode = ForwardMode.TARGET_VERIFY
+    runner._glue = MetadataGlueGraph("cpu", strict=True)
+    _replay_prep(runner, fb, variant="default")
+    assert isinstance(backend.forward_metadata, Snapshot)
+    assert backend.forward_metadata is runner._builder.forward_metadata
+    assert not runner._glue.disabled and runner._glue.eager == 0
 
 
 @pytest.mark.parametrize("in_ci", [False, True])

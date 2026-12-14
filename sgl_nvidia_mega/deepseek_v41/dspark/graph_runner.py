@@ -156,6 +156,10 @@ class _MetadataBuilder:
         self._runner = runner
         self.forward_metadata = None
 
+    def requires_eager_metadata_for(self, forward_mode) -> bool:
+        # SGLang's MetadataGlueGraph.run asks this of every backend it is handed
+        return self.requires_eager_metadata
+
     def init_forward_metadata_out_graph(self, fb):
         runner = self._runner
         backend = runner.attn_backend
@@ -455,6 +459,7 @@ SGLANG_READS = {
     "srt/layers/attention/base_attn_backend.py": (
         "attn_backend_list",
         "requires_eager_metadata",
+        "requires_eager_metadata_for",
     ),
     "srt/layers/attention/deepseek_v4_backend.py": (
         "DeepseekV4AttnBackend",

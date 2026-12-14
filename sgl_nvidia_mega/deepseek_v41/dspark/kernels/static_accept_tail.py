@@ -232,13 +232,6 @@ def static_accept_tail_torch(
         gated_commit_lens_out[:bs].copy_(gated)
 
 
-SGLANG_MOVED = {
-    "kernels/ops/speculative/dspark/static_accept_tail.py:_static_accept_tail_kernel": "b3aa8c862078a065",
-    "kernels/ops/speculative/dspark/static_accept_tail.py:static_accept_tail": "41c7c9366152b6b5",
-    "kernels/ops/speculative/dspark/static_accept_tail.py:_static_accept_tail_triton": "6a60e614bb864b35",
-    "kernels/ops/speculative/dspark/static_accept_tail.py:static_accept_tail_torch": "38359aec5efe4f3a",
-}
-
 SGLANG_READS = {
     "kernels/ops/speculative/dspark/dispatch.py": ("inputs_on_cuda",),
     "kernels/ops/speculative/dspark/simulated_bonus.py": (

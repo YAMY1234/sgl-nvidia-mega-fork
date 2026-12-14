@@ -426,33 +426,6 @@ def build_block_accept(
     return accept
 
 
-SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "79684f4ec83752f5",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "e989047cad78728f",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "868bbf773b34fcc3",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": "bd6b1a0007d90310",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "b090f895e2eb2f65",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "9dc681d9665df630",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "b5cfbd4530131976",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "5da2ef54f303b316",
-    "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": "df30931aca9d3b9a",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "5c299e2dbc617752",
-}
-
-
-SGLANG_MOVED_TO = {
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.run_static": "VerifyEpilogue.run_static",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept_static_greedy": "VerifyEpilogue._accept_static_greedy",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.engram_history": "VerifyEpilogue.engram_history",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._static_accept_tail": "VerifyEpilogue._static_accept_tail",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._log_accept_tail": "VerifyEpilogue._log_accept_tail",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._commit_engram_history": "VerifyEpilogue._commit_engram_history",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue.read_block_accept_lens": "VerifyEpilogue.read_block_accept_lens",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._accept": "VerifyEpilogue._accept",
-    "srt/speculative/dspark_components/dspark_verify.py:build_block_accept": "build_block_accept",
-    "srt/speculative/dspark_components/dspark_verify.py:DsparkVerifyEpilogue._scatter_future_relay": "VerifyEpilogue._scatter_future_relay",
-}
-
 SGLANG_READS = {
     "srt/configs/model_execution.py": ("draft_model_scope",),
     "kernels/ops/embeddings/engram_hash.py": ("engram_commit_history",),

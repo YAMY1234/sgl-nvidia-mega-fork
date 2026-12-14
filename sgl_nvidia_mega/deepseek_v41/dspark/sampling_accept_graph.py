@@ -263,15 +263,6 @@ class DsparkSamplingAcceptGraph:
         return graph
 
 
-# The plugin includes sglang#52529; these digests still identify the host originals.
-SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:sampling_accept_commit_lens": "5de2dc88e1d80f21",
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.__init__": "fc7bb6ed0c2ac3bf",
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph.run": "7a767e1820db1bf8",
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph._run": "3ea83b9c13b112b0",
-    "srt/speculative/dspark_components/dspark_sampling_accept_graph.py:DsparkSamplingAcceptGraph._capture": "7ee1d558281f4102",
-}
-
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("graph_capture",),
     "srt/sampling/sampling_batch_info.py": ("SamplingFacts",),

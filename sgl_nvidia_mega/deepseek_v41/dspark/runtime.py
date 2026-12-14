@@ -52,15 +52,6 @@ from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpil
 logger = logging.getLogger(__name__)
 
 
-SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "d608493d0a747554",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "166569a3d8250c7f",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "677aed8688637f51",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._begin_simulated_step_ahead": "3141f778ed2b500c",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._stage_target_verify_metadata": "e3e47239f023fda1",
-}
-
-
 class DSparkRuntime:
     bindings = DSPARK_BINDINGS
     # The DecodeCudaGraphRunner subclasses SGLang captures the two graphs with; None
@@ -716,14 +707,6 @@ class DSparkRuntime:
         )
 
 
-SGLANG_MOVED_TO = {
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._sampling_graph_eligible": "DSparkRuntime._sampling_graph_eligible",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._block_accept_lens": "DSparkRuntime._block_accept_lens",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._future_relay_in_graph": "DSparkRuntime._future_relay_in_graph",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._begin_simulated_step_ahead": "DSparkRuntime._begin_simulated_step_ahead",
-    "srt/speculative/dspark_components/dspark_worker_v2.py:DSparkWorkerV2._stage_target_verify_metadata": "DSparkRuntime._stage_target_verify_metadata",
-}
-
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "attn_dp_enabled",
@@ -871,10 +854,4 @@ SGLANG_READS = {
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
     "srt/speculative/ragged_verify.py": ("verify_lens",),
     "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": ("pull",),
-}
-# sgl-project/sglang#54361 adds the binding file and the propose parameter; until
-# SGLang main has it, the contract test skips these reads, naming the change.
-SGLANG_REQUIRES = {
-    "srt/speculative/dspark_components/dspark_draft.py:propose(before_forward)": "sglang#54361",
-    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py:pull": "sglang#54361",
 }

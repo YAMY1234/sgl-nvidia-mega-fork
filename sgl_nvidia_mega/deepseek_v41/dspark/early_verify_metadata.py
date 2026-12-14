@@ -153,14 +153,6 @@ class EarlyVerifyMetadata:
             self._staged = None
 
 
-SGLANG_MOVED = {
-    "srt/model_executor/runner/early_verify_metadata.py:EarlyVerifyMetadata.__init__": "e49fd94977a81311",
-    "srt/model_executor/runner/early_verify_metadata.py:EarlyVerifyMetadata.stage": "5174aeaff70d5acb",
-    "srt/model_executor/runner/early_verify_metadata.py:EarlyVerifyMetadata.take": "ab9d4c23d5e05b97",
-    "srt/model_executor/runner/early_verify_metadata.py:EarlyVerifyMetadata.count_variant": "6a9244d323273ca3",
-    "srt/model_executor/runner/early_verify_metadata.py:EarlyVerifyMetadata.discard": "04622b9feef3861e",
-}
-
 SGLANG_READS = {
     "srt/environ.py": ("envs", "SGLANG_PLB_STREAM_PRIORITY"),
     "srt/model_executor/cuda_graph_buffer_registry.py": (

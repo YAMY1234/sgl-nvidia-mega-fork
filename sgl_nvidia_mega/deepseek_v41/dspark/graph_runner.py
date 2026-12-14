@@ -447,35 +447,6 @@ class DraftGraphRunner(_RoundRunner):
         super()._run_capture_tail_hooks(out, forward_batch, num_tokens)
 
 
-SGLANG_MOVED = {
-    "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend.glue_target_verify_metadata": "1a7ad3e7d3cd6b28",
-    "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend._uses_early_verify_metadata": "5eabf9f22c662b2c",
-    "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend._install_early_verify_metadata": "2de1a44a4720eef8",
-    "srt/layers/attention/deepseek_v4_backend.py:_replan_topk_in_graph": "6ffdb9daf30fe802",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:_attention_variant_during_prep": "2b579dc75f017211",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._forks_draft_metadata_prep": "fd506a39ecb4caec",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._wants_early_verify_metadata": "7387a915cb1a2fb2",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner.stage_verify_metadata_early": "87184a309462096c",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._take_early_verify_metadata": "97ff64fc06025ea3",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._glues_target_verify_metadata": "572920faf37b7815",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._prep_attention_variant": "7b7fe0905da7a8c4",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._early_variant_for": "ca21d50af39f138d",
-}
-SGLANG_MOVED_TO = {
-    "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend.glue_target_verify_metadata": "target_metadata_refusal",
-    "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend._uses_early_verify_metadata": "_MetadataBuilder.init_forward_metadata_out_graph",
-    "srt/layers/attention/deepseek_v4_backend.py:DeepseekV4AttnBackend._install_early_verify_metadata": "TargetGraphRunner._install_early_verify_metadata",
-    "srt/layers/attention/deepseek_v4_backend.py:_replan_topk_in_graph": "_replan_topk_in_graph",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:_attention_variant_during_prep": "_attention_variant_during_prep",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._forks_draft_metadata_prep": "DraftGraphRunner.capture",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._wants_early_verify_metadata": "TargetGraphRunner.capture",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner.stage_verify_metadata_early": "TargetGraphRunner.stage_verify_metadata_early",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._take_early_verify_metadata": "TargetGraphRunner._take_staged_inputs",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._glues_target_verify_metadata": "TargetGraphRunner.capture",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._prep_attention_variant": "TargetGraphRunner._init_replay_attn_metadata",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:DecodeCudaGraphRunner._early_variant_for": "TargetGraphRunner.stage_verify_metadata_early",
-}
-
 SGLANG_READS = {
     "kernels/ops/attention/dsv4/__init__.py": ("plan_topk_v2",),
     "srt/arg_groups/fields/*.py": ("attn_cp_size", "debug_cuda_graph"),
@@ -580,12 +551,4 @@ SGLANG_READS = {
         "read_ragged_verify_mode",
         "STATIC",
     ),
-}
-# The runner seams sgl-project/sglang#54361 adds; until SGLang has them, the contract
-# test skips these reads, naming the change.
-SGLANG_REQUIRES = {
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:_init_capture_attn_metadata(forward_batch)": "sglang#54361",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:_private_input_slots": "sglang#54361",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:_run_capture_tail_hooks(num_tokens)": "sglang#54361",
-    "srt/model_executor/runner/decode_cuda_graph_runner.py:_take_staged_inputs(glue_key)": "sglang#54361",
 }

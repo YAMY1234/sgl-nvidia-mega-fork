@@ -353,27 +353,6 @@ def defer_context_kv_refusal(
     return "; ".join(why for refused, why in reasons if refused)
 
 
-SGLANG_MOVED = {
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.__init__": "5330de47c916754c",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.pending": "b97d935ab23c0739",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore._pool": "c03c0d592187706b",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.logits_pre_hook": "2251b47468ca08b7",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.join_projection": "74526e9f54d346f9",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.stage": "4e069f30d2a7e49d",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.note_staged": "cf0d01b764195b46",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore._disarm_stale_rows": "c65f6a6f0ae753a3",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.write": "922f424b4dbd5867",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore._flush": "d79ec1534094f6a1",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.before_draft_forward": "1eebba70907496e0",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.attach_draft": "6439aea732ba5cb9",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.capture_head_hook": "3b8d2ebdba500f18",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.join": "0efd6bcb359eb959",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:DeferredDraftKVStore.disarm": "448022870de98e68",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:_capturing": "3e26c95c181266f9",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:maybe_build_deferred_draft_kv": "441f4723dd10349b",
-    "srt/speculative/dspark_components/dspark_deferred_draft_kv.py:defer_context_kv_refusal": "2fc989a5dfcfca1d",
-}
-
 SGLANG_READS = {
     "srt/configs/model_execution.py": ("draft_model_scope",),
     "srt/arg_groups/fields/*.py": (

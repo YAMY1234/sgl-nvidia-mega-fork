@@ -29,15 +29,3 @@ class MetadataPrepFork:
         torch.cuda.current_stream().wait_event(self._pending_join)
         self._pending_join = None
         return True
-
-
-SGLANG_MOVED = {
-    "srt/model_executor/runner_utils/forked_metadata_prep.py:fork_in_graph_metadata_prep": "46c37c3d77a8ed5a",
-    "srt/model_executor/runner_utils/forked_metadata_prep.py:join_in_graph_metadata_prep": "1336040849cff47d",
-}
-
-
-SGLANG_MOVED_TO = {
-    "srt/model_executor/runner_utils/forked_metadata_prep.py:fork_in_graph_metadata_prep": "MetadataPrepFork.fork",
-    "srt/model_executor/runner_utils/forked_metadata_prep.py:join_in_graph_metadata_prep": "MetadataPrepFork.join",
-}

@@ -577,27 +577,4 @@ def blockwise_rejection_torch(
     return capped, bonus.long(), raw - capped
 
 
-# sglang#51692 changes the plugin's arithmetic; pins identify the host originals.
-SGLANG_MOVED = {
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:rejection_noise_key": "2756786f540b29bb",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:make_rejection_noise": "df19b32c3a7261c7",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_step_seed": "b2a737edcfe6e763",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_rotl32": "a231d3dc972c7b52",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_murmur3_mix": "8dfc5a9bbce4b388",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_murmur3_uniform32": "a25a2b79b9d7f6cf",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_log1p_neg_stable": "8b027e5503e5b220",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_global_lse": "a05e0f41c1595b0d",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_stats_kernel": "188d78bb72ff790d",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_rejection_kernel": "ecff9d30d096d3ae",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_resample_kernel": "ea23bf6489f0a4a6",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_insert_kernel": "15274f14799a41cb",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:BlockwiseRejection.execute": "d109dc6bad62b66f",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:blockwise_rejection_triton": "4dc4ddd46ff97a01",
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:blockwise_rejection_torch": "42d75de482844d28",
-}
-
-SGLANG_MOVED_TO = {
-    "kernels/ops/speculative/dspark/blockwise_rejection.py:_global_lse": "_log_normalizer_parts",
-}
-
 SGLANG_READS = {"kernels/ops/speculative/dspark/dispatch.py": ("inputs_on_cuda",)}

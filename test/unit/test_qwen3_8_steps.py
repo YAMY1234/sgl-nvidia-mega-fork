@@ -116,6 +116,7 @@ def _qsa_layer(log, rows):
     return SimpleNamespace(
         is_qsa=True,
         alt_stream=_Stream("alt", log),
+        kv_fp4_quant=False,  # Qwen3.8's qwen4_exp checkpoint (sglang#55684)
         _prepare_qkv_gate=log.op("prepare_qkv_gate", (q, k, v, gate)),
         _compute_qsa_topk_indices=log.op("indexer", indices),
         attn=log.op("attention", o),

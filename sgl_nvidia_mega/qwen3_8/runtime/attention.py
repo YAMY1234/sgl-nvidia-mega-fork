@@ -85,6 +85,8 @@ SGLANG_READS = {
         "get_attn_backend",
         "get_is_capture_mode",
         "is_in_breakable_cuda_graph",
+        "kv_fp4_quant",
+        "_kv_fp4_round_trip",
     ),
     "srt/models/qwen3_5.py": (
         "o_proj",
@@ -115,6 +117,8 @@ SGLANG_READS = {
         "req_to_token_pool",
         "token_to_kv_pool",
         "prefetch_cp_kv",
+        "forward_extend(output_gate)",
+        "forward_decode(output_gate)",
     ),
     "srt/layers/attention/qsa/config.py": ("budget", "block_topk"),
     "srt/layers/attention/qsa/qsa_indexer.py": ("_use_fused_prep", "index_qk_proj"),
@@ -268,6 +272,7 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
     from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
     from sglang.srt.models.qwen4_exp import (
         _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD,
+        _kv_fp4_round_trip,
         _shards_rows_over_cp,
         fused_sigmoid_mul,
         get_attn_backend,
@@ -288,6 +293,11 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
         member(layer, "attention.alt_stream").wait_stream(current_stream)
 
     q, k, v, gate = _qkv_gate(layer, hidden_states, positions, forward_batch)
+    # sgl-project/sglang#55684: a Qwen4 checkpoint's K/V round trip through FP4 (the QSA
+    # slots refuse it at build, runtime._kv_fp4_reason); the binding has no kv_fp4_quant
+    if layer.kv_fp4_quant:
+        k = _kv_fp4_round_trip(k, member(layer, "attention.head_dim"))
+        v = _kv_fp4_round_trip(v, member(layer, "attention.head_dim"))
 
     if overlap_indexer:
         with torch.cuda.stream(member(layer, "attention.alt_stream")):
@@ -306,6 +316,10 @@ def _self_attention(layer, hidden_states, positions, forward_batch):
             layer, "qsa_attention.compute_qsa_topk_indices"
         )(hidden_states, positions, forward_batch)
 
+    # the backend applies the output gate with the selection (sgl-project/sglang#55684)
+    if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        attention_kwargs["output_gate"] = gate
+        gate = None
     attn_output = member(layer, "attention.attn")(
         q, k, v, forward_batch, **attention_kwargs
     )

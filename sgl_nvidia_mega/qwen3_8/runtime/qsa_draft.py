@@ -160,6 +160,8 @@ class DraftGlue:
         )
         loc = fb.out_cache_loc
         rows = q.shape[0]
+        # an FP4 KV pool (sgl-project/sglang#55684's kv_scales branch) is not eligible,
+        # and config_reasons refuses one
         if (
             not member(backend, "qsa.fused_kv_pool_eligible")
             or trtllm_decode is None

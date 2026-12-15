@@ -8,7 +8,7 @@
 # (fused_qk_gemma_rmsnorm_rope_gate), python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 # (QSAIndexer._forward_impl's prefill branch and select_prefill_tokens) and
 # python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
-# (QwenSparseAttnBackend.forward_extend and capture_mtp_sparse_indices), routed as the
+# (QwenSparseAttnBackend._forward_extend and capture_mtp_sparse_indices), routed as the
 # source routes them (union prefill and its output alias, row pack, host lengths, scale
 # fold, row-tiled QK norm + RoPE + gate), and the plugin's fast prefill selection and
 # TMA packed prefill.
@@ -377,6 +377,8 @@ def extend(executor, layer, x, st):
     graph = is_in_breakable_cuda_graph()
     if decline_reason(layer, x, st.fb, backend, graph=graph):
         return None
+    # no FP4 K/V round trip (sgl-project/sglang#55684): build refuses the slot where
+    # SGLang does one (runtime._kv_fp4_reason)
     q, k, v, gate = qkv_gate(options, layer, x, st.positions, st)
     if graph:
         from sgl_nvidia_mega.qwen3_8.runtime import prefill_graph
@@ -385,6 +387,7 @@ def extend(executor, layer, x, st):
         out = prefill_graph.qsa(executor, layer, x, q, k, v, st)
     else:
         out = attend(options, layer, x, q, k, v, backend, st)
+    # SGLang hands this gate to forward_extend, which applies the same fused_sigmoid_mul
     return finish(layer, out, gate)
 
 

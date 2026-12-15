@@ -410,6 +410,8 @@ def _call_kwargs(experts, topk_output, x_fp4, x_sf) -> dict:
     """The stock call's ``trtllm_fp4_block_scale_moe`` arguments: SGLang's
     ``fused_experts_none_to_flashinfer_trtllm_fp4`` on a logits-bypassed top-k with its
     finalize deferred, with the quant info ``ModelOptNvFp4FusedMoEMethod.apply`` builds."""
+    # The call's pre-quantized NVFP4 branch does not apply here: only DeepseekV2MoE
+    # constructs Nvfp4RoutedInputPreQuant, which Qwen3.8's router cannot supply.
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         get_activation_type,
         trtllm_moe_enable_pdl,

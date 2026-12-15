@@ -81,6 +81,7 @@ SGLANG_READS = {
         "ModelOptFp8LinearMethod",
         "use_marlin",
         "use_sm120_fp8",
+        "should_use_torch_scaled_mm",
         "use_flashinfer_bmm",
         "orig_dtype",
         '"input_scale"',
@@ -178,6 +179,7 @@ def unsupported(gdn) -> str:
         not isinstance(method, ModelOptFp8LinearMethod)
         or method.use_marlin
         or method.use_sm120_fp8
+        or method.should_use_torch_scaled_mm is not None
         or not out.use_flashinfer_bmm
         or out.input_scale.numel() != 1
     ):

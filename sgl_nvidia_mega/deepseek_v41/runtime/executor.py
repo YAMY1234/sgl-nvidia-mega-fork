@@ -210,10 +210,12 @@ class MegakernelDecode:
                     delattr(st.fb, attr)
             residual, pre = self._layers(st, x)
             collapsed = boundary.final_collapse(st)
+            final_normed = boundary.final_normed(st)
         finally:
+            engram.finish(st)
             boundary.clear(st)
         if collapsed is not None:
-            return boundary.head(st, residual, collapsed)
+            return boundary.head(st, residual, collapsed, normed=final_normed)
         return logits.head(st, residual, pre)
 
     def _layers(self, st, x):
@@ -230,7 +232,7 @@ class MegakernelDecode:
         for i in range(m.start_layer, m.end_layer):
             layer = m.layers[i]
             st.layer_id = i
-            engram.before_layer(i, st)
+            engram.before_layer(i, st, layer)
             if layer.engram is not None or i in capture:
                 boundary.materialize(layer, st)
             if layer.engram is not None:
@@ -244,9 +246,10 @@ class MegakernelDecode:
                 a_in = boundary.pre(layer, "attn", st, aux)
                 part = attention.step(layer, a_in, st)
                 m_in = boundary.post(layer, "attn", part, st)
-                engram.before_moe(i, st)
+                engram.before_moe(i, st, layer)
                 out = moe.step(layer, m_in, st)
                 boundary.post(layer, "ffn", out, st)
+        engram.finish(st)
         return boundary.final(st)
 
     def _with_parity(

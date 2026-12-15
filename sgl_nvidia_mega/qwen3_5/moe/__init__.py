@@ -186,7 +186,8 @@ def step(layer, x: torch.Tensor, st, defer: bool, reduce=None):
     x = x.view(-1, hidden)
     if defer and rows == 0:
         raise RuntimeError("Qwen deferred finalize does not support M=0")
-    # the gate is a plain linear on CUDA (no AMX, no NPU)
+    # the gate is a plain linear on CUDA (no AMX, no NPU); SGLang's fused_finalize_gate
+    # stays off, as the upstream gate requires hidden width 2560 and Qwen3.5 serves 4096
     use_fused_gate = member(mlp, "moe.shared_expert_gate") is not None
     if rows == 0:
         # Empty DP ranks skip the shared expert and gate, but must participate
@@ -266,6 +267,7 @@ def _dual_stream(mlp, x, use_fused_gate: bool, defer: bool, st):
                     )
         current.wait_stream(member(mlp, "moe.alt_stream"))
         return routed, shared
+    # this copy keeps the clone sgl-project/sglang#52989 skips for non-inplace experts
     shared = (
         member(mlp, "moe.forward_shared_experts")(
             x.clone(), apply_gate=not use_fused_gate

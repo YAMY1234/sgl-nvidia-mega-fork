@@ -26,6 +26,7 @@ from sglang.srt.managers.overlap_utils import (
     offer_future_relay_buffers,
 )
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     _simulated_rows,
@@ -358,10 +359,12 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    draft_block: Optional[DraftBlockResult] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
-    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
+    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus;
+    ``draft_block`` gives it the draft's step logits for the stop row's residual."""
     bs = correct_len.shape[0]
     if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
@@ -376,6 +379,7 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                draft_block=draft_block,
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -457,6 +461,7 @@ SGLANG_READS = {
         "new_seq_lens",
         "tokens",
     ),
+    "srt/speculative/dspark_components/dspark_draft.py": ("DraftBlockResult",),
     "srt/speculative/dspark_components/dspark_kv_inject.py": (
         "inject_target_hidden",
         "swa_ring_size",
@@ -484,6 +489,7 @@ SGLANG_READS = {
         "out_tokens_buf",
         "read_accept",
         "sample_simulated_bonus",
+        "sample_simulated_bonus(draft_block)",
         "sim_bonus",
         "sim_seed_buf",
         "sim_temperatures_buf",

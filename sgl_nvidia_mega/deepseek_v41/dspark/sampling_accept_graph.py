@@ -25,7 +25,8 @@ the region stages the stores from it.
 The caller routes only all-sampled steps without top-k / top-p, logit adjustments or
 grammar; everything else keeps the eager accept. Under SGLANG_SIMULATE_ACC_LEN the region
 draws the bonus at the simulated row from the buffers the caller stages with
-begin_sim_bonus.
+begin_sim_bonus; a stop row draws from max(p - q, 0) with the draft's step logits, as
+the eager accept does.
 """
 
 from __future__ import annotations
@@ -37,10 +38,14 @@ from typing import Optional
 
 import msgspec
 import torch
+from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+    simulated_bonus_sample_graph,
+)
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
+from sglang.srt.speculative.dspark_components.dspark_verify import _residual_draft_args
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
 from sgl_nvidia_mega.deepseek_v41.dspark.accept import accept_draft_tokens
@@ -107,7 +112,14 @@ def sampling_accept_commit_lens(
     )
     bonus_logits = io.logits
     if epilogue.simulated_num_correct_drafts is not None:
-        bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
+        bonus = (
+            simulated_bonus_sample_graph(
+                **epilogue._sim_bonus_args(io.logits, bs),
+                **_residual_draft_args(draft_block, bs),
+            )
+            .to(bonus.dtype)
+            .view_as(bonus)
+        )
         bonus_logits = None
     commit_lens = build_block_accept(
         correct_len=correct_len,
@@ -264,6 +276,9 @@ class DsparkSamplingAcceptGraph:
 
 
 SGLANG_READS = {
+    "kernels/ops/speculative/dspark/simulated_bonus.py": (
+        "simulated_bonus_sample_graph",
+    ),
     "srt/distributed/parallel_state.py": ("graph_capture",),
     "srt/sampling/sampling_batch_info.py": ("SamplingFacts",),
     "srt/sampling/verify_accept.py": ("BlockAccept", "accept_lens"),
@@ -276,6 +291,10 @@ SGLANG_READS = {
         "greedy_draft",
         "params",
         "step_logits",
+    ),
+    "srt/speculative/dspark_components/dspark_verify.py": (
+        "_residual_draft_args",
+        "_sim_bonus_args",
     ),
     "srt/speculative/spec_tp_sync.py": (
         "SpecTpSync",

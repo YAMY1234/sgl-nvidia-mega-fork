@@ -215,6 +215,7 @@ class VerifyExecutor(TargetVerifyExecutor):
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            draft_block=draft_block,
         )
 
 

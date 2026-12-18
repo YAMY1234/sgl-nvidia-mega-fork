@@ -29,7 +29,7 @@ def _tp_sync():
 # ---------------------------------------------------------------- GPU parity
 
 
-def _gpu_case(*, bs, graph_bs, vocab, seed):
+def _gpu_case(*, bs, graph_bs, vocab, seed, simulated_num_correct_drafts=None):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dev = "cuda"
     target = torch.randn(graph_bs * STRIDE, vocab, device=dev, generator=gen) * 3
@@ -55,7 +55,11 @@ def _gpu_case(*, bs, graph_bs, vocab, seed):
         ),
     )
     epi = dspark_verify.VerifyEpilogue(
-        max_bs=8, verify_num_draft_tokens=STRIDE, device=dev, tp_sync=_tp_sync()
+        max_bs=8,
+        verify_num_draft_tokens=STRIDE,
+        device=dev,
+        tp_sync=_tp_sync(),
+        simulated_num_correct_drafts=simulated_num_correct_drafts,
     )
     epi.static_io[(graph_bs, io.hidden.data_ptr())] = io
     epi.begin_static_step(bs, armed=False)
@@ -176,6 +180,66 @@ def test_cpu_sampling_region_writes_block_accept(monkeypatch, gated, gate_value)
         assert lengths.tolist() == [2 * gate_value, 0]
     else:
         assert lengths is None
+
+
+def test_cpu_simulated_region_draws_the_residual_bonus(monkeypatch):
+    """SGLANG_SIMULATE_ACC_LEN: the region draws the stop-row bonus with the draft's
+    step logits, draft temperature 0 on argmax-drafted rows (their bonus stays a target
+    draw), and commits that bonus at the simulated length."""
+    bs, width, vocab = 2, 3, 10
+    io = dspark_verify.StaticVerifyIO(
+        candidates=torch.tensor([[7, 2, 3], [8, 4, 5]]),
+        logits=torch.zeros(bs * width, vocab),
+        hidden=torch.zeros(bs * width, 4),
+        seq_lens=torch.tensor([10, 20]),
+        req_pool_indices=torch.arange(bs),
+        out_cache_loc=torch.zeros(bs * width, dtype=torch.int64),
+        positions=torch.arange(bs * width),
+    )
+    epi = dspark_verify.VerifyEpilogue(
+        max_bs=bs,
+        verify_num_draft_tokens=width,
+        device="cpu",
+        tp_sync=_tp_sync(),
+        simulated_num_correct_drafts=torch.tensor([1]),
+    )
+    epi.begin_sim_bonus(bs, torch.tensor([0.7, 0.9]))
+    step_logits = torch.randn(bs, width - 1, vocab)
+    sampler = SimpleNamespace(
+        greedy_draft=False,
+        step_logits=step_logits,
+        params=SimpleNamespace(
+            greedy_mask=torch.tensor([True, False]),
+            temperatures=torch.tensor([0.5, 0.9]),
+        ),
+    )
+    monkeypatch.setattr(
+        sag,
+        "accept_draft_tokens",
+        lambda **kw: (torch.tensor([2, 0]), torch.tensor([6, 9]), torch.tensor([0, 0])),
+    )
+    seen = {}
+    monkeypatch.setattr(
+        sag,
+        "simulated_bonus_sample_graph",
+        lambda **kw: seen.update(kw) or torch.tensor([4, 5]),
+    )
+    sag.sampling_accept_commit_lens(
+        io,
+        verify_lens=torch.tensor([3, 3]),
+        gate=torch.ones(1, dtype=torch.int32),
+        gated=False,
+        draft_sampler=sampler,
+        epilogue=epi,
+        tp_sync=_tp_sync(),
+        block_verification=False,
+        rejection_noise=None,
+    )
+    assert torch.equal(seen["draft_logits"], step_logits)
+    assert torch.equal(seen["draft_temperatures"], torch.tensor([0.0, 0.9]))
+    accept = epi.read_accept(bs)
+    assert accept.num_correct_drafts.tolist() == [1, 1]
+    assert accept.bonus_tokens.tolist() == [4, 5]
 
 
 def test_cpu_region_keeps_each_verify_graphs_hidden(monkeypatch):
@@ -377,6 +441,53 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
         got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)
+    assert graph.num_replays == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_simulated_replay_draws_the_residual_bonus(monkeypatch):
+    """SGLANG_SIMULATE_ACC_LEN: a replay draws the stop-row bonus from max(p - q, 0),
+    as the eager sample_simulated_bonus does at the same seed; argmax-drafted rows draw
+    from p."""
+    bs = 8
+    correct = torch.full((1,), 2, dtype=torch.int64, device="cuda")  # a stop row
+    io, sampler, epi = _gpu_case(
+        bs=bs, graph_bs=bs, vocab=2048, seed=31, simulated_num_correct_drafts=correct
+    )
+    params = sampler.params
+    params.greedy_mask[:2] = True
+    epi.begin_sim_bonus(bs, params.temperatures[:bs])
+    graph = _graph(epi, sampler, monkeypatch)
+    block = DraftBlockResult(
+        draft_tokens=io.candidates[:, 1:],
+        corrected_logits=sampler.step_logits[:bs],
+        greedy_mask=params.greedy_mask[:bs],
+        temperatures=params.temperatures[:bs],
+        greedy_draft=False,
+    )
+
+    def eager_bonus(seed, draft_block):
+        return dspark_verify.sample_simulated_bonus(
+            target_logits=io.logits,
+            correct_len=correct.repeat(bs),
+            greedy_bonus=torch.zeros(bs, dtype=torch.int64, device="cuda"),
+            sampling_info=sag.GraphSamplingInfo(temperatures=params.temperatures[:bs]),
+            bs=bs,
+            verify_num_draft_tokens=STRIDE,
+            seed=seed,
+            draft_block=draft_block,
+        )
+
+    for step in range(4):  # eager warm-up, capture + replay, then replays
+        seed = 77 + step
+        epi.sim_seed_buf.fill_(seed)
+        want = eager_bonus(seed, block)
+        # Otherwise a plain target draw would pass too.
+        assert not torch.equal(want[2:], eager_bonus(seed, None)[2:]), step
+        out = graph.run(bs=bs, target_logits=io.logits, target_hidden=io.hidden)
+        torch.cuda.synchronize()
+        assert torch.equal(out.num_correct_drafts, correct.expand(bs)), step
+        assert torch.equal(out.bonus_tokens, want), step
     assert graph.num_replays == 3
 
 

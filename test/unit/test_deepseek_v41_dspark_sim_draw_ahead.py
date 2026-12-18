@@ -17,6 +17,7 @@ from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 
 from sgl_nvidia_mega.deepseek_v41.dspark import accept as accept_mod
 from sgl_nvidia_mega.deepseek_v41.dspark import runtime as worker_mod
+from sgl_nvidia_mega.deepseek_v41.dspark import verify as verify_mod
 from sgl_nvidia_mega.deepseek_v41.dspark.accept import VerifyExecutor
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
     VerifyEpilogue as DsparkVerifyEpilogue,
@@ -161,6 +162,44 @@ def test_eager_accept_reads_the_executors_own_copies(monkeypatch):
     assert seen["tp_sync"] is tp_sync
     assert seen["block_verification"] is True
     assert seen["simulated_num_correct_drafts"] is correct_len
+
+
+def test_eager_simulated_bonus_gets_the_draft_block(monkeypatch):
+    """The eager accept hands its draft block to the simulated bonus, which draws a stop
+    row from max(p - q, 0) with the block's step logits."""
+    executor = _plugin_executor(
+        tp_sync=SimpleNamespace(sync=lambda site, t: None),
+        simulated_num_correct_drafts=torch.ones((1,), dtype=torch.int64),
+        simulated_acc_len_rng=simulated_acc_len_generator(1234),
+    )
+    executor._simulated_bonus_seed = 7
+    zeros = torch.zeros(BS, dtype=torch.int64)
+    monkeypatch.setattr(
+        accept_mod, "accept_draft_tokens", lambda **kw: (zeros, zeros, zeros)
+    )
+    seen = {}
+    monkeypatch.setattr(
+        verify_mod,
+        "sample_simulated_bonus",
+        lambda **kw: seen.update(kw) or torch.full((BS,), 3),
+    )
+    draft_block = object()
+    accept = executor.accept_and_finalize(
+        folded_accept=False,
+        bs=BS,
+        verify_ids_2d=None,
+        target_logits=torch.zeros(BS * (GAMMA + 1), 8),
+        draft_block=draft_block,
+        sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=False)),
+        draft_input=None,
+        layout=None,
+        prefix_lens=torch.full((BS,), 10),
+        draft_tokens=torch.zeros(BS, GAMMA, dtype=torch.int64),
+        simulate_bonus_sampling_info=SimpleNamespace(),
+    )
+    assert seen["draft_block"] is draft_block
+    assert seen["seed"] == 7
+    assert accept.bonus_tokens.tolist() == [3] * BS
 
 
 if __name__ == "__main__":

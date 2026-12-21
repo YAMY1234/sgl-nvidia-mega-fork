@@ -338,4 +338,33 @@ def install(target_model_runner):
         return vt.sample(_o, vi, b, lo, gm, *a, **k)
 
     ewc.eagle_sample = eagle_sample
+    # SGLang with SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1 verifies through
+    # speculative_runtime_hooks.post_verify, which calls eagle_utils.eagle_sample
+    # (looked up at call time) with a VerifyTreeView and a StockVerifyBatch, not
+    # eagle_worker_common.eagle_sample. Route that call through the tail too:
+    # gather() keeps only this rank's logits shard, so SGLang's own sampler would
+    # read the placeholder.
+    import sglang.srt.speculative.eagle_utils as eu
+
+    orig_u = eu.eagle_sample
+    if not getattr(orig_u, "_glm5mk", False):
+
+        def eagle_sample_u(vi, b, lo, gm=None, *a, _o=orig_u, **k):
+            if not hasattr(b, "has_grammar"):
+                b = _BatchView(b, gm)
+            return vt.sample(_o, vi, b, lo, gm, *a, **k)
+
+        eagle_sample_u._glm5mk = True
+        eu.eagle_sample = eagle_sample_u
     return vt
+
+
+class _BatchView:
+    """A StockVerifyBatch with the ScheduleBatch names VerifyTail.sample reads."""
+
+    def __init__(self, batch, grammar_mask):
+        self._b = batch
+        self.has_grammar = grammar_mask is not None
+
+    def __getattr__(self, k):
+        return getattr(self._b, k)

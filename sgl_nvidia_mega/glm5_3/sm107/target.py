@@ -1031,6 +1031,30 @@ def bind_runner(model_runner):
 
 
 D_LAYERS = (0, 1, 2)
+
+
+def _dense_bf16(lin):
+    """Return the dense MLP weight of ``lin`` as a BF16 [out, in] tensor.
+
+    GLM-5.2 NVFP4 keeps layers 0-2 in BF16. GLM-5.3 NVFP4 stores them as
+    ModelOpt FP8 (per-tensor or channelwise scale); after SGLang's
+    ``process_weights_after_loading`` the weight is an FP8 [in, out] view and
+    ``weight_scale`` is a scalar or an [out, 1] column. The megakernel reads
+    BF16 [out, in], so dequantize a private copy and leave the FP8 layer, which
+    the non-megakernel paths still use, untouched.
+    """
+    w = lin.weight
+    if w.dtype == torch.bfloat16:
+        return w
+    assert w.dtype == torch.float8_e4m3fn, (w.dtype, tuple(w.shape))
+    wt = w.t().float()
+    s = lin.weight_scale.float()
+    if s.numel() == 1:
+        wt = wt * s.reshape(())
+    else:
+        assert s.numel() == wt.shape[0], (tuple(s.shape), tuple(wt.shape))
+        wt = wt * s.reshape(-1, 1)
+    return wt.to(torch.bfloat16).contiguous()
 COUNTED_CLEARS = 155
 MCAST_BYTES = 10152960
 
@@ -1153,7 +1177,7 @@ class D012Runner:
         assert tuple(w["w_o"].shape) == (384, 32, 2048), w["w_o"].shape
         del wov
 
-        gu, dn = mlp.gate_up_proj.weight, mlp.down_proj.weight
+        gu, dn = _dense_bf16(mlp.gate_up_proj), _dense_bf16(mlp.down_proj)
         assert (
             gu.dtype == torch.bfloat16
             and tuple(gu.shape) == (1536, 6144)

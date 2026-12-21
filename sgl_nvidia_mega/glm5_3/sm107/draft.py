@@ -502,6 +502,9 @@ class _FakeLogits:
     def __init__(self, next_token_logits, hidden_states):
         self.next_token_logits = next_token_logits
         self.hidden_states = hidden_states
+        # SGLang's draft-extend path reads this LogitsProcessorOutput field
+        # (None unless the logits processor returned TP argmax partials).
+        self.next_token_argmax_partials = None
 
 
 class _LeanFB:

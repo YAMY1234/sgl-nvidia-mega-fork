@@ -335,7 +335,63 @@ def install(target_model_runner):
     orig_s = ewc.eagle_sample
 
     def eagle_sample(vi, b, lo, gm=None, *a, _o=orig_s, **k):
+        # larger batches were gathered in full: SGLang's sampler serves them
+        if not (vt.active or vt.in_graph) or "shape" in VerifyTail.uncovered(vi, b):
+            return _o(vi, b, lo, gm, *a, **k)
         return vt.sample(_o, vi, b, lo, gm, *a, **k)
 
     ewc.eagle_sample = eagle_sample
+    # SGLang with SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1 verifies through
+    # speculative_runtime_hooks.post_verify, which calls eagle_utils.eagle_sample
+    # (looked up at call time) with a VerifyTreeView and a StockVerifyBatch, not
+    # eagle_worker_common.eagle_sample. Route that call through the tail too:
+    # gather() keeps only this rank's logits shard, so SGLang's own sampler would
+    # read the placeholder.
+    import sglang.srt.speculative.eagle_utils as eu
+
+    orig_u = eu.eagle_sample
+    if not getattr(orig_u, "_glm5mk", False):
+
+        def eagle_sample_u(vi, b, lo, gm=None, *a, _o=orig_u, **k):
+            # Only the verify whose logits the tail kept (bs=1, 8 tokens, topk 1,
+            # gathered by this tail); every other batch keeps SGLang's sampler.
+            if not hasattr(b, "has_grammar"):
+                b = _BatchView(b, gm)
+            # gather() keeps only the [8, vocab/16] logits of a one-request verify;
+            # larger batches were gathered in full, so SGLang's sampler serves them.
+            if not (vt.active or vt.in_graph) or "shape" in VerifyTail.uncovered(vi, b):
+                return _o(vi, getattr(b, "_b", b), lo, gm, *a, **k)
+            return vt.sample(_o, vi, b, lo, gm, *a, **k)
+
+        eagle_sample_u._glm5mk = True
+        eu.eagle_sample = eagle_sample_u
+    # SGLang's EAGLE post-verify CUDA graphs (SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH,
+    # on with the runtime optimization) would capture the tail's host-side state and
+    # cross-rank exchange; keep the tail's one-request verify eager.
+    try:
+        import sglang.srt.speculative.eagle_post_verify_graphs as pvg
+    except ModuleNotFoundError:
+        pvg = None
+    cls = getattr(pvg, "EaglePostVerifyGraphs", None)
+    if cls is not None and not getattr(cls._key, "_glm5mk", False):
+        orig_key = cls._key
+
+        def key_w(self, batch, verify_input, *a, _o=orig_key, **k):
+            if (vt.active or vt.in_graph) and len(batch.seq_lens) == 1:
+                return None
+            return _o(self, batch, verify_input, *a, **k)
+
+        key_w._glm5mk = True
+        cls._key = key_w
     return vt
+
+
+class _BatchView:
+    """A StockVerifyBatch with the ScheduleBatch names VerifyTail.sample reads."""
+
+    def __init__(self, batch, grammar_mask):
+        self._b = batch
+        self.has_grammar = grammar_mask is not None
+
+    def __getattr__(self, k):
+        return getattr(self._b, k)

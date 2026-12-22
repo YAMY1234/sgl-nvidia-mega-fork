@@ -17,7 +17,10 @@ guard each by name, and bind all or none of the names of SGLang's own phases
 (``DFLASH_STOCK_BINDINGS``). The Qwen3.5 and Qwen3.8 steps read SGLang's Qwen model
 members by key (``member(obj, "key")``); SGLang's Qwen binding must name each key. A file that moved between SGLang versions is named newest first,
 ``"new.py|old.py"``; the first one present is checked. A read name such as
-"replication|layout" accepts either field.
+"replication|layout" accepts either field. A read ``"f(p)"`` names a parameter of
+``f``; a read listing ``f``'s whole parameter list, such as
+``"f(self, a, *b, c, **d)"``, fails when SGLang adds, drops or reorders one, so a
+module that calls an SGLang function positionally declares the call that way.
 An explicitly guarded opt-in extension uses ``SGLANG_OPTIONAL_READS``: its
 file may be absent, but all declared names must match when it is installed.
 The feature's tests must cover rejection when its extension is unavailable.
@@ -76,14 +79,25 @@ def _tree(path: Path) -> ast.Module:
 @lru_cache(maxsize=None)
 def _provided(path: Path) -> frozenset:
     """What a source file provides: definitions, assignment targets (``x.name = ...``
-    too), imported names, parameters as ``f(p)`` and string literals as ``"x"``."""
+    too), imported names, parameters as ``f(p)``, a function's whole parameter list
+    as ``f(a, b, *c, d, **e)`` and string literals as ``"x"``."""
     names = set()
     for node in ast.walk(_tree(path)):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
             if not isinstance(node, ast.ClassDef):
-                params = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                args = node.args
+                params = args.posonlyargs + args.args + args.kwonlyargs
                 names.update(f"{node.name}({p.arg})" for p in params)
+                whole = [p.arg for p in args.posonlyargs + args.args]
+                if args.vararg is not None:
+                    whole.append(f"*{args.vararg.arg}")
+                elif args.kwonlyargs:
+                    whole.append("*")
+                whole += [p.arg for p in args.kwonlyargs]
+                if args.kwarg is not None:
+                    whole.append(f"**{args.kwarg.arg}")
+                names.add(f"{node.name}({', '.join(whole)})")
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
@@ -133,7 +147,7 @@ def _id(path: Path) -> str:
 @pytest.mark.parametrize("path", READERS, ids=_id)
 def test_every_sglang_import_is_declared(path):
     contracts = _declared(path) | _declared(path, "SGLANG_OPTIONAL_READS")
-    declared = {n for names in contracts.values() for n in names}
+    declared = {n.split("(", 1)[0] for names in contracts.values() for n in names}
     undeclared = _sglang_imports(path) - declared
     assert not undeclared, f"{_id(path)}: declare {sorted(undeclared)} in SGLANG_READS"
 
@@ -144,6 +158,8 @@ def test_sglang_provides_what_the_plugin_reads(path):
         pytest.skip(f"{NO_K31_HOST}: {_id(path)}")
     if _id(path).startswith(M31_PACKAGE) and not _has_m31_host():
         pytest.skip(f"{NO_M31_HOST}: {_id(path)}")
+    if _id(path).startswith(ERNIE55_PACKAGE) and not _files(ERNIE55_HOST):
+        pytest.skip(f"{NO_ERNIE55_HOST}: {_id(path)}")
     missing, unchecked = [], []
     required = _declared(path)
     optional = _declared(path, "SGLANG_OPTIONAL_READS")
@@ -305,6 +321,13 @@ def _has_m31_host() -> bool:
     return name in frozenset().union(*map(_provided, _files(pattern)))
 
 
+# ERNIE's construction and weight-loading callbacks require the paired SGLang
+# migration. Older pinned SGLang versions skip its reads, naming each file.
+ERNIE55_PACKAGE = "sgl_nvidia_mega/ernie55/"
+ERNIE55_HOST = "srt/kernel_plugins/nvidia/ernie55_low_latency_binding.py"
+NO_ERNIE55_HOST = "this SGLang has no ERNIE 5.5 low-latency binding"
+
+
 def _has_draft_check() -> bool:
     return any(DRAFT_CHECK_NAMES[0] in _provided(path) for path in _files(DRAFT_CHECK))
 
@@ -431,6 +454,25 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         untolerated = names - callables - data - preparation - _binding_functions()
         untolerated = {n for n in untolerated if not n.startswith("get_")}
         assert not untolerated, f"{_id(path)}: {sorted(untolerated)}"
+
+
+def test_a_whole_parameter_list_read_fails_on_any_parameter_change(tmp_path):
+    path = tmp_path / "mod.py"
+    path.write_text(
+        "class C:\n"
+        "    def f(self, n, backend):\n"
+        "        pass\n"
+        "def g(a, /, b, *c, d, **e):\n"
+        "    pass\n"
+        "def h(a, *, b):\n"
+        "    pass\n"
+    )
+    provided = _provided(path)
+    assert "f(self, n, backend)" in provided and "f(backend)" in provided
+    assert "g(a, b, *c, d, **e)" in provided
+    assert "h(a, *, b)" in provided and "h(a, b)" not in provided
+    for stale in ("f(self, n)", "f(self, backend, n)", "f(self, n, backend, x)"):
+        assert stale not in provided
 
 
 def test_native_preparation_agreement_signature():
@@ -801,13 +843,6 @@ def _module_level_names(module: str) -> Optional[frozenset]:
 
 PLUGIN_IMPORTS = _plugin_imports_in_sglang()
 
-# Package modules SGLang main already imports whose Mega PR has not merged yet. Each
-# entry is temporary: the test fails once the module exists, so that PR removes it.
-PENDING_PLUGIN_MODULES = {
-    # sgl-project/sglang#56208 merged first
-    "sgl_nvidia_mega.ernie55": "sgl-project/sgl-nvidia-mega#164",
-}
-
 
 # SGLang's host bindings (the Kimi K3.1 ones) import package modules by path: a move
 # or rename here fails at a GPU server's first covered step, so pin each name.
@@ -828,18 +863,5 @@ PENDING_PLUGIN_MODULES = {
 )
 def test_the_package_defines_what_sglang_imports_from_it(site, module, name):
     names = _module_level_names(module)
-    pending = next(
-        (
-            pr
-            for prefix, pr in PENDING_PLUGIN_MODULES.items()
-            if module.startswith(prefix)
-        ),
-        None,
-    )
-    if pending is not None:
-        assert names is None, (
-            f"{module} exists now: remove its PENDING_PLUGIN_MODULES entry ({pending})"
-        )
-        pytest.skip(f"SGLang {site} imports {module}, which {pending} adds")
     assert names is not None, f"SGLang {site} imports the missing module {module}"
     assert name in names, f"SGLang {site} imports {module}.{name}, which is not defined"

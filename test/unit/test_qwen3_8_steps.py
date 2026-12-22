@@ -21,6 +21,7 @@ import pytest
 import torch
 from sglang.srt.layers import hyperconnection, logits_processor
 from sglang.srt.layers.attention.qsa import qsa_indexer as sglang_indexer
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils import (
     breakable_cuda_graph,
 )
@@ -128,15 +129,18 @@ def _qsa_layer(log, rows):
 def test_the_pinned_qsa_step_issues_what_sglangs_self_attention_issues(capture):
     def run(which):
         x = torch.zeros(7, 4)
-        log = _log(x=x, positions="pos", batch="fb")
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, _original_forward_mode=None
+        )
+        log = _log(x=x, positions="pos", batch=batch)
         layer = _qsa_layer(log, 7)
         with _capture(log, capture):
             if which == "sglang":
                 out = qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention(
-                    layer, positions="pos", hidden_states=x, forward_batch="fb"
+                    layer, positions="pos", hidden_states=x, forward_batch=batch
                 )
             else:
-                out = attention._self_attention(layer, x, "pos", "fb")
+                out = attention._self_attention(layer, x, "pos", batch)
         return log, out
 
     log = _same(lambda: run("sglang"), lambda: run("plugin"))
@@ -275,7 +279,9 @@ def _gated_residual(log, per_branch):
     g = torch.Generator().manual_seed(9)
     down, up = torch.randn(6, 8, generator=g), torch.randn(8, 6, generator=g)
     log.known.update(down=down, up=up)
-    return SimpleNamespace(
+    gr = hyperconnection.GatedResidual.__new__(hyperconnection.GatedResidual)
+    torch.nn.Module.__init__(gr)
+    gr.__dict__.update(
         hc_count=2,
         hidden_size=4,
         params_dtype=torch.float64,
@@ -284,11 +290,14 @@ def _gated_residual(log, per_branch):
         input_mix_weight_down=SimpleNamespace(weight=down),
         input_mix_weight_up=SimpleNamespace(weight=up),
         _jit_mix_ok=False,
+        _sm120_mix_ok=False,
+        _sm120_boundary_ok=False,
         _flydsl_mix_ok=lambda: False,
         _fused_hc_ok=False,
         _gate_stream=None,
         _mix_compute=_fn(log, "mix_compute", lambda x, d, u, hc, h: x[:, :h] + 1),
     )
+    return gr
 
 
 @pytest.mark.parametrize(

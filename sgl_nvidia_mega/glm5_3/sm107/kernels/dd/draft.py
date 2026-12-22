@@ -1194,6 +1194,17 @@ def ts_block_scan(v: cutlass.Float32, red: cute.Tensor, base: cutlass.Constexpr)
 
 
 @cute.jit
+def ts_cut_thread(reached: cutlass.Boolean, red: cute.Tensor):
+    """The first thread whose inclusive mass reaches the target, else 255. Rounding can let no thread, or several,
+    straddle the target; every rank has to take the same bin."""
+    tid, _, _ = cute.arch.thread_idx()
+    cut = cutlass.Float32(255)
+    if reached:
+        cut = tid.to(cutlass.Float32)
+    return (-ts_block_reduce(-cut, red, 560, True)).to(cutlass.Int32)
+
+
+@cute.jit
 def ts_value(bits: cutlass.Uint32):
     return bits_f32(bits << cutlass.Uint32(16))
 
@@ -1408,7 +1419,7 @@ def target_sample(
         target = top_p * hist_total
         if target > hist_total:
             target = hist_total
-        if (incl >= target) & (incl - csum < target):
+        if tid == ts_cut_thread(incl >= target, red):
             red[600] = bits_f32(bin_c.to(cutlass.Uint32))
             red[601] = incl - csum
         cute.arch.sync_threads()
@@ -1506,11 +1517,7 @@ def target_sample(
             fine[r] = bits_f32(fw[r])
             fsum = fsum + fine[r]
         incl2 = c_above + ts_block_scan(fsum, red, 576)
-        if tid == 255:
-            red[602] = bits_f32(cutlass.Uint32(0))
-            red[603] = incl2
-        cute.arch.sync_threads()
-        if (incl2 >= target) & (incl2 - fsum < target):
+        if tid == ts_cut_thread(incl2 >= target, red):
             red[602] = bits_f32(bin_f.to(cutlass.Uint32))
             red[603] = incl2
         cute.arch.sync_threads()

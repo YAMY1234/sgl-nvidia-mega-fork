@@ -536,3 +536,65 @@ def test_the_cute_dsl_ops_are_bitwise_equal_to_the_references():
                 f(bonus, drafts, sl, o[0], mode, o[1], o[2], o[3])
                 res.append(o)
             assert all(torch.equal(x, y) for x, y in zip(*res))
+
+
+@pytest.mark.skipif(
+    torch is None or not torch.cuda.is_available(), reason="needs a GPU with CuTe DSL"
+)
+def test_the_sampling_cut_is_taken_by_exactly_one_thread():
+    c = pytest.importorskip("cutlass")
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
+    from cutlass.memory import SmemAllocator
+
+    from sgl_nvidia_mega.glm5_3.sm107.kernels.dd import draft
+
+    class Cut:
+        @cute.jit
+        def __call__(self, mass, incl, cut, stream):
+            self.kernel(mass, incl, cut).launch(
+                grid=(mass.shape[0], 1, 1), block=(256, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(self, mass, incl, cut):
+            tid, _, _ = cute.arch.thread_idx()
+            row, _, _ = cute.arch.block_idx()
+            red = SmemAllocator().allocate_tensor(
+                c.Float32, cute.make_layout((1024,)), 16
+            )
+            x = draft.ts_block_scan(mass[row, tid], red, 576)
+            if tid == 255:
+                red[604] = x
+            cute.arch.sync_threads()
+            incl[row, tid] = x
+            taken = draft.ts_cut_thread(x >= red[604], red)
+            cut[row, tid] = c.Int32(1) if tid == taken else c.Int32(0)
+
+    rows = 4096
+    fake = [
+        make_fake_tensor(t, (rows, 256), (256, 1))
+        for t in (c.Float32,) * 2 + (c.Int32,)
+    ]
+    major, minor = torch.cuda.get_device_capability()
+    run = cute.compile(
+        Cut(),
+        *fake,
+        make_fake_stream(use_tvm_ffi_env_stream=True),
+        options=f"--gpu-arch=sm_{major}{minor}a --enable-tvm-ffi",
+    )
+    # top_p = 1: the target is the total mass, and the lowest bins are empty
+    g = torch.Generator("cuda").manual_seed(0)
+    mass = torch.rand(rows, 256, device="cuda", generator=g).pow(8)
+    last = torch.randint(1, 256, (rows, 1), device="cuda", generator=g)
+    mass[torch.arange(256, device="cuda").expand(rows, -1) >= last] = 0
+    incl = torch.zeros_like(mass)
+    cut = torch.full((rows, 256), -1, dtype=torch.int32, device="cuda")
+    run(mass, incl, cut)
+    torch.cuda.synchronize()
+    reached = incl >= incl[:, 255:]
+    assert (cut.sum(1) == 1).all()
+    assert torch.equal(cut.argmax(1), reached.int().argmax(1))
+    # rounding leaves rows where no thread straddles the target, or several do
+    straddle = (reached & (incl - mass < incl[:, 255:])).sum(1)
+    assert (straddle == 0).any()

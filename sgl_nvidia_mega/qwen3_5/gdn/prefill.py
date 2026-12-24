@@ -170,7 +170,7 @@ def step(gdn, hidden, view, forward_batch):
         inplace_update=True,
     )
     if view.has_track:
-        if view.track_ssm_h_src.numel():
+        if view.track_ssm_h_src is not None and view.track_ssm_h_src.numel():
             ssm[view.track_ssm_h_dst] = h.squeeze(0)[view.track_ssm_h_src].to(
                 ssm.dtype, copy=False
             )

@@ -54,9 +54,9 @@ seed rows when the backend captures them.
 Numerics against SGLang's stock path: ``qk_rows`` is bitwise as the source's Triton
 compiles the stock kernel (its claim, not shown here); ``pack_rows``, ``scale_fold``,
 ``host_path`` and ``tma_prefill`` are bitwise (the source's claims; ``tma_prefill`` only
-on the passes stock runs with the same tile); ``fast_select`` selects the blocks the
-stock relative selection selects (its scorer stores the stock logits bitwise; with
-``scorer_tc`` the scorer is on tensor cores, the hardware's bits, so ties may move);
+on the passes stock runs with the same tile). With identical logits, custom
+``fast_select`` kernels match the stock block set except at cutoff ties. The order
+can differ. With ``scorer_tc``, tensor-core rounding can also change the scores.
 ``union`` is the stock attention up to rounding (128-token union tiles and another MMA
 order), a tolerance slot."""
 
@@ -138,7 +138,7 @@ SGLANG_READS = {
         "req_pool_indices",
     ),
     "srt/layers/attention/qsa/kernel.py": ("expand_qsa_block_indices", "qsa_fast_topk"),
-    "srt/layers/attention/qsa/mqa.py": ("HAS_TILELANG",),
+    "srt/layers/attention/qsa/mqa.py": ("HAS_TILELANG", "qsa_logits_width(width)"),
     "srt/layers/attention/qsa/sparse_attn.py": (
         "_get_best_config",
         "pack_qsa_prefill_kv",
@@ -645,7 +645,7 @@ def select_prefill(
     scale-folded scorer; any other call is SGLang's. ``capacity``: the compressed keys
     the fast select is declared for (``compressed_capacity``)."""
     from sglang.srt.kernel_plugins.nvidia.qwen_binding import member
-    from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG
+    from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG, qsa_logits_width
 
     rows = q.shape[0]
     relative = (
@@ -672,6 +672,9 @@ def select_prefill(
         dtype=torch.int32,
         device=q.device,
     )
+    # Ragged top-k v2 reads four FP32 scores at a time. Only the score
+    # buffer is padded. Row starts and ends still delimit the valid keys.
+    score_width = qsa_logits_width(max_row_keys)
     if (
         options.fast_select
         and fast_select_reason(ix, q, compressed_keys, output, max_row_keys, capacity)
@@ -686,7 +689,7 @@ def select_prefill(
             query_positions,
             sequence_lengths_for_rows,
             output,
-            max_row_keys,
+            score_width,
         )
         return output, "fast_select"
     _select_scale_fold(
@@ -698,7 +701,7 @@ def select_prefill(
         query_positions,
         sequence_lengths_for_rows,
         output,
-        max_row_keys,
+        score_width,
     )
     return output, "scale_fold"
 

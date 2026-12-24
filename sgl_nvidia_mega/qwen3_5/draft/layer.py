@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/models/qwen3_5_mtp.py": ("embed_tokens",),
+    "srt/models/qwen3_5_mtp.py": ("is_mrope_enabled", "embed_tokens"),
     "srt/layers/logits_processor.py": (
         "_compute_lm_head",
         "_compute_lm_head(embedding_bias)",
@@ -63,6 +63,12 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", '"tp_size"', '"moe_ep_size"'),
     "srt/kernel_plugins/nvidia/qwen_binding.py": ("member",),
 }
+
+
+def draft_positions(parts, positions, mrope_positions):
+    if parts.lm.is_mrope_enabled and mrope_positions is not None:
+        return mrope_positions
+    return positions
 
 
 def fc_input(parts, token_ids, hidden):

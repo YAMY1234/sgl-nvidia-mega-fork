@@ -15,10 +15,11 @@ import pytest
 # any fake below replaces one of SGLang's Qwen modules.
 import sglang.srt.kernel_plugins.nvidia.qwen_binding  # noqa: F401
 import torch
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.models import qwen2_moe, qwen3_5
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega._sglang_spec import Step, load_spec
 from sgl_nvidia_mega.qwen3_5 import (
     attention,
     gdn,
@@ -62,12 +63,11 @@ class _CudaMeta:
         )
 
 
-registry = load_spec()
-
-
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     monkeypatch.setattr(registry, "_REGISTRY", {})
     monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)

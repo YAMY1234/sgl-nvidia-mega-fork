@@ -1693,7 +1693,7 @@ class K31DFlashRuntimeGuard(unittest.TestCase):
                 speculative_num_draft_tokens=8,
                 speculative_draft_kv_cache_dtype="fp8_e4m3",
                 speculative_draft_window_size=1024,
-                enable_nvidia_megakernel=True,
+                enable_megakernel=True,
                 cuda_graph_config=with_phase(
                     default_cuda_graph_config(), "decode", bs=list(graph_bs)
                 ),

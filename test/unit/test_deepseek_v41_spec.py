@@ -35,7 +35,7 @@ registry = load_spec()
 
 DOCUMENTED = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=4,
     kv_cache_dtype="fp8_e4m3",
     speculative_algorithm="DSPARK",
@@ -66,6 +66,7 @@ def _refusal(hf=None, dtype="bfloat16", isa="sm_103", env=None, **args) -> str:
     )
     with (
         contextlib.ExitStack() as stack,
+        patch.object(guards, "current_platform", SimpleNamespace(is_cuda=lambda: True)),
         patch.object(guards, "plugin_reasons", return_value=[]),
         patch.object(
             guards,

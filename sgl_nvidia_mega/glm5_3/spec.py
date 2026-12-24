@@ -110,7 +110,7 @@ SGLANG_READS = {
         "speculative_num_steps",
         "speculative_adaptive",
         "enable_multi_layer_eagle",
-        "enable_cp_decode_attn_tp",
+        "cp_decode_attn_mode",
         "enable_kv_cache_sharding",
         "enable_layernorm_sp",
         "enable_attn_tp_input_scattered",
@@ -174,10 +174,10 @@ SERVER_ARGS = {
     "speculative_num_steps": frozenset(t - 1 for _, t in ACCEPTED),
     "speculative_adaptive": frozenset(_OFF),
     "enable_multi_layer_eagle": frozenset(_OFF),
+    "cp_decode_attn_mode": frozenset({None}),
     # layouts and communication variants that change the verify step's op sequence
     **dict.fromkeys(
         (
-            "enable_cp_decode_attn_tp",
             "enable_kv_cache_sharding",
             "enable_layernorm_sp",
             "enable_attn_tp_input_scattered",
@@ -502,7 +502,7 @@ def pd_reasons(cfg) -> list[str]:
             return []
         return [
             f"PD disaggregation ({mode} role) is served at TP{tp} only in the decode "
-            f"role; launch the {mode} role without --enable-nvidia-megakernel"
+            f"role; launch the {mode} role without --enable-megakernel"
         ]
     return [
         f"PD disaggregation ({mode} role) is served at the TP4 profiles and at the "
@@ -542,7 +542,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             getattr(envs, name).clear()
         else:
             logger.info(
-                "--enable-nvidia-megakernel: set %s=%s for %s",
+                "--enable-megakernel: set %s=%s for %s",
                 name,
                 getattr(envs, name).get(),
                 SPEC.name,

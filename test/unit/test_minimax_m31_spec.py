@@ -28,7 +28,7 @@ registry = load_spec()
 # the documented launch (README.md)
 DOCUMENTED = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=4,
     kv_cache_dtype="fp8_e4m3",
     page_size=128,
@@ -69,6 +69,7 @@ def _refusal(
     )
     with (
         contextlib.ExitStack() as stack,
+        patch.object(guards, "current_platform", SimpleNamespace(is_cuda=lambda: True)),
         patch.object(guards, "plugin_reasons", return_value=[]),
         patch.object(
             guards,

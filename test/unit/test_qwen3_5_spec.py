@@ -41,7 +41,7 @@ def registered(monkeypatch):
 # The measured TP8 server (the speculative algorithm as resolved: NEXTN is EAGLE)
 DOCUMENTED = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=8,
     nnodes=2,
     kv_cache_dtype="fp8_e4m3",
@@ -70,6 +70,7 @@ def _refusal(text=None, dtype="bfloat16", isa="sm_103", **args) -> str:
         text_config=SimpleNamespace(**{**TEXT_CONFIG, **(text or {})}),
     )
     with (
+        patch.object(guards, "current_platform", SimpleNamespace(is_cuda=lambda: True)),
         patch.object(guards, "plugin_reasons", return_value=[]),
         patch.object(
             guards,

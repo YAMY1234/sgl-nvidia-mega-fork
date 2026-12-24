@@ -6,7 +6,7 @@ Slot attn_core_lean reads SGLang's ``v41_new`` KV layout, which suits one reques
 attention TP8 + MoE TP4 x EP2 and nothing else: under it swap-AB declines, so verify steps
 past 8 rows (more than one request) and TP4 run SGLang's slower attention.
 
-So, on a server with ``--enable-nvidia-megakernel`` serving DeepSeek-V4.1 at ``--tp 8
+So, on a server with ``--enable-megakernel`` serving DeepSeek-V4.1 at ``--tp 8
 --ep-size 2`` with ``--max-running-requests 1`` and no PD disaggregation, this module's
 resolution step sets ``SGLANG_DSV4_KV_LAYOUT=v41_new`` when the user left it unset and
 slot attn_core_lean is requested, ahead of SGLang's megakernel admission
@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
+    "srt/platforms/__init__.py": ("current_platform",),
+    "srt/platforms/device_mixin.py": ("is_cuda",),
     "srt/arg_groups/resolution_hooks.py": (
         "register_resolution_hook",
         '"handle_nvidia_megakernel"',
@@ -34,7 +36,7 @@ SGLANG_READS = {
     "srt/environ.py": ("envs", "SGLANG_DSV4_KV_LAYOUT"),
     "srt/configs/model_config.py": ("hf_config",),
     "srt/arg_groups/fields/*.py": (
-        "enable_nvidia_megakernel",
+        "enable_megakernel",
         "max_running_requests",
         "disaggregation_mode",
         "tp_size",
@@ -91,12 +93,14 @@ def choose(server_args) -> list[str]:
         model_config_of,
         resolving_view,
     )
+    from sglang.srt.platforms import current_platform
+
+    cfg = resolving_view(server_args)
+    if not cfg.enable_megakernel or not current_platform.is_cuda():
+        return []
 
     from sgl_nvidia_mega.deepseek_v41.spec import ARCHITECTURE
 
-    cfg = resolving_view(server_args)
-    if not cfg.enable_nvidia_megakernel:
-        return []
     hf_config = model_config_of(server_args).hf_config
     if (
         ARCHITECTURE not in (hf_config.architectures or ())

@@ -20,9 +20,9 @@ from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_m
 from sglang.srt.runtime_context import get_parallel
 
 from .low_latency_gemm import Ernie5_5LowLatencyGemm
+from .serving import ARCHITECTURE as ARCHITECTURE
 from .sm103.ernie55_combine_push import MAX_PUSH_BLOCKS
 
-ARCHITECTURE = "Ernie5_5_MoeForCausalLM"
 API_VERSION = 5
 MAX_ROWS = Ernie5_5LowLatencyGemm.MAX_TOKENS
 SGLANG_READS = {

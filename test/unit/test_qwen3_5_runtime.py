@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega._sglang_spec import Step, load_spec
 from sgl_nvidia_mega.qwen3_5 import (
     runtime,
     topology,
@@ -17,12 +18,12 @@ from sgl_nvidia_mega.qwen3_5 import (
 from sgl_nvidia_mega.qwen3_5.runtime import executor, hooks, parity
 from sgl_nvidia_mega.qwen3_5.runtime.state import StepState
 
-registry = load_spec()
-
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     monkeypatch.setattr(registry, "_REGISTRY", {})
     monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)
@@ -82,7 +83,9 @@ def test_an_explicit_empty_policy_keeps_every_slot_off(monkeypatch):
 
 
 def test_cp_slots_build_the_plugin_state_before_validation(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5.sm103.attention.q35_cp_lite import CpLite
 
@@ -116,7 +119,9 @@ def test_cp_slots_refuse_an_incompatible_page_and_skip_an_unbuilt_topology(
     monkeypatch, caplog
 ):
     monkeypatch.setenv(runtime.SLOTS_ENV, "skv2_cp")
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5.sm103.attention.q35_cp_lite import CpLite
 
@@ -635,7 +640,8 @@ def test_the_build_covers_more_requests_only_where_a_slot_runs(
 
 
 def test_the_build_hands_over_the_binding_and_ships_the_bitwise_draft_entries():
-    from sgl_nvidia_mega._sglang_spec import ENTRIES
+    from sglang.kernels.plugin_kernels.megakernel.spec import ENTRIES
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     built = _verify()
@@ -737,7 +743,8 @@ def _draft_ctx():
 
 
 def test_the_mtp_draft_covers_no_step():
-    from sgl_nvidia_mega._sglang_spec import ENTRIES
+    from sglang.kernels.plugin_kernels.megakernel.spec import ENTRIES
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     built = draft.SPEC.build("lm", SimpleNamespace(context_len=4096), _draft_ctx())
@@ -755,7 +762,8 @@ def test_the_mtp_draft_covers_no_step():
 
 
 def test_an_explicit_policy_controls_the_draft_entries(monkeypatch):
-    from sgl_nvidia_mega._sglang_spec import ENTRIES
+    from sglang.kernels.plugin_kernels.megakernel.spec import ENTRIES
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"draft_loop", "draft_extend"}))
@@ -1872,7 +1880,8 @@ def test_prefill_plan_keeps_real_multimodal_batches_on_stock():
 
 
 def test_prefill_unsupported_view_returns_the_original_before_state_writes():
-    from sgl_nvidia_mega._sglang_spec import Step
+    from sglang.kernels.plugin_kernels.megakernel.spec import Step
+
     from sgl_nvidia_mega.qwen3_5.runtime.prefill import Qwen35Prefill
 
     model = SimpleNamespace(
@@ -1886,7 +1895,9 @@ def test_prefill_unsupported_view_returns_the_original_before_state_writes():
 
 
 def test_prefill_keeps_stock_speculative_hooks_under_the_runtime_switch(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5.runtime.prefill import Qwen35Prefill
 
@@ -1898,7 +1909,11 @@ def test_prefill_keeps_stock_speculative_hooks_under_the_runtime_switch(monkeypa
     monkeypatch.setenv("SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION", "1")
     monkeypatch.setattr(plugin_binding, "built_megakernel", lambda lm: built)
     defaults = object()
-    assert plugin_binding.bind_speculative_runtime_hooks(model, defaults) is defaults
+    options = {"enabled": True} if hasattr(plugin_binding, "ForwardBinding") else {}
+    assert (
+        plugin_binding.bind_speculative_runtime_hooks(model, defaults, **options)
+        is defaults
+    )
 
 
 def _gdn_prefill_state_case(monkeypatch, strided):

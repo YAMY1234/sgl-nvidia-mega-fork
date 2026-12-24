@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import logging
 
+from sgl_nvidia_mega.common.host import RESOLUTION_STEP
+
 logger = logging.getLogger(__name__)
 
 SGLANG_READS = {
@@ -13,7 +15,7 @@ SGLANG_READS = {
     "srt/platforms/device_mixin.py": ("is_cuda",),
     "srt/arg_groups/resolution_hooks.py": (
         "register_resolution_hook",
-        '"handle_nvidia_megakernel"',
+        '"resolve_megakernel"|"handle_nvidia_megakernel"',
     ),
     "srt/arg_groups/model_override_base.py": ("resolving_view", "model_config_of"),
     "srt/environ.py": (
@@ -26,7 +28,7 @@ SGLANG_READS = {
 }
 
 ARCHITECTURE = "Ernie5_5_MoeForCausalLM"
-STEP = "handle_nvidia_megakernel"
+STEP = RESOLUTION_STEP
 _DEFAULTS = (
     ("SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION", True),
     ("SGLANG_SPEC_TP_SYNC", "rng"),

@@ -10,7 +10,7 @@ So, on a server with ``--enable-megakernel`` serving DeepSeek-V4.1 at ``--tp 8
 --ep-size 2`` with ``--max-running-requests 1`` and no PD disaggregation, this module's
 resolution step sets ``SGLANG_DSV4_KV_LAYOUT=v41_new`` when the user left it unset and
 slot attn_core_lean is requested, ahead of SGLang's megakernel admission
-(``handle_nvidia_megakernel``), and logs it.
+(the megakernel resolution step), and logs it.
 
 Slot moe_balanced needs every expert-parallel rank to hold all routed experts
 (``--ep-num-redundant-experts`` equal to the routed count). That costs weight memory and
@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import logging
 
+from sgl_nvidia_mega.common.host import RESOLUTION_STEP
+
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -30,7 +32,7 @@ SGLANG_READS = {
     "srt/platforms/device_mixin.py": ("is_cuda",),
     "srt/arg_groups/resolution_hooks.py": (
         "register_resolution_hook",
-        '"handle_nvidia_megakernel"',
+        '"resolve_megakernel"|"handle_nvidia_megakernel"',
     ),
     "srt/arg_groups/model_override_base.py": ("resolving_view", "model_config_of"),
     "srt/environ.py": ("envs", "SGLANG_DSV4_KV_LAYOUT"),
@@ -48,7 +50,7 @@ SGLANG_READS = {
 }
 
 # SGLang's resolution step this one runs ahead of
-STEP = "handle_nvidia_megakernel"
+STEP = RESOLUTION_STEP
 # the (tp_size, ep_size) and request count the settings suit
 TOPOLOGY = (8, 2)
 REQUESTS = 1

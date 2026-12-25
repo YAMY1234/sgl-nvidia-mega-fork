@@ -132,11 +132,7 @@ SGLANG_READS = {
 
 # forward mirrors GatedDeltaNet.forward when BF16 pins are on
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": (
-        "ff40a6653f83b8b6",
-        "604e1c2afbed13db",
-        "a26759d5c3c50dc3",
-    ),
+    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "0cae57f7fa22209f",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
@@ -327,7 +323,7 @@ def forward(gdn, hidden_states, forward_batch):
         core_attn_out = core_attn_out_pad
 
     nv = gdn.num_v_heads // gdn.attn_tp_size
-    if not use_strided_prefill_z and _fp8_tuple_input(gdn.out_proj, len(z) // nv):
+    if not use_strided_prefill_z and _fp8_tuple_input(gdn.out_proj, z.shape[0] // nv):
         fp8, _, _ = _layer_norm_fwd(
             core_attn_out,
             gdn.norm.weight,

@@ -51,7 +51,6 @@ SGLANG_READS = {
         "out_proj",
         "attn",
         "forward",
-        "_gdn_decode_fused_proj_conv",
         "_is_cpu",
         "_is_cuda",
         "_GDN_FUSED_QKVZBA_RATIOS",
@@ -235,7 +234,6 @@ def forward(gdn, hidden_states, forward_batch):
     from sglang.srt.models.qwen3_5 import (
         _GDN_FUSED_QKVZBA_RATIOS,
         _fp8_tuple_input,
-        _gdn_decode_fused_proj_conv,
         _is_cpu,
         _is_cuda,
         _layer_norm_fwd,
@@ -256,7 +254,7 @@ def forward(gdn, hidden_states, forward_batch):
         backend = getattr(backend, "linear_attn_backend", backend)
         packed_verify = getattr(backend, "supports_packed_verify", False)
     use_fused_proj_conv = (
-        _gdn_decode_fused_proj_conv
+        _is_cuda
         and (forward_batch.forward_mode.is_decode() or packed_verify)
         and isinstance(projected_states_qkvz, torch.Tensor)
         and isinstance(projected_states_ba, torch.Tensor)

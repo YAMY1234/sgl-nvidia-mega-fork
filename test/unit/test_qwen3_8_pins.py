@@ -1221,7 +1221,6 @@ class TestStockStepMirrors(_Gemm):
         core = packed[:, :4] * packed[:, 6:10]
         for decode, want_fused in ((True, [True]), (False, [])):
             fused.clear()
-            self.runs.clear()
             mode = SimpleNamespace(
                 is_target_verify=lambda: False, is_decode=lambda: decode
             )
@@ -1234,9 +1233,10 @@ class TestStockStepMirrors(_Gemm):
             out = gdn_step.forward(layer, x, fb)
             self.assertTrue(torch.equal(out, _gemm(core, layer.out_proj.weight)))
             self.assertEqual(fused, want_fused)
-            self.assertEqual(self.runs, [("tgv", 6)] * 4)
         layer._forward_input_proj.assert_not_called()
         self.assertEqual(layer.out_proj.calls, 0)
+        # both projections of both forwards on their pins, plus each pin's first check
+        self.assertEqual(self.runs, [("tgv", 6)] * 6)
 
     def stock_qsa(self, round_trip=None, **layer):
         """SGLang's qwen4_exp names _self_attention imports, a 6-row pin for o_proj and

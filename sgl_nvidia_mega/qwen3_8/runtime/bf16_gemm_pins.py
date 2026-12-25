@@ -148,7 +148,7 @@ SGLANG_MIRRORS = {
         "4c0f2bea04efcc36",
     ),
     # The fused boundary and mix additions require SM120; this executor serves SM10x.
-    "srt/layers/hyperconnection.py:GatedResidual.mix": "cf32fbe122b96548",
+    "srt/layers/hyperconnection.py:GatedResidual.mix": "45275b45c0b3af12",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._attn_mix": "c7b8a9994049394f",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._ffn_mix": "72f0a0d8ae06d42a",
     "srt/models/qwen4_exp.py:_MixStreams.__call__": "ce8ab88fd77307b5",

@@ -30,6 +30,8 @@ SGLANG_READS = {
         "_verify_outputs",
         "_verify_uses_greedy",
         "_can_use_sparse_uno_tree_target_sampling",
+        "_can_use_sparse_rejection_target_probs",
+        "_sparse_rejection_target_probs",
         "_sharded_tokens",
         "_chain_accept_applies",
         "_chain_accept",
@@ -56,7 +58,8 @@ SGLANG_READS = {
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
     # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
-    "srt/speculative/eagle_utils.py:_tree_accept": "d7416b1bd450e6a4",
+    # sgl-project/sglang#48090: the sparse rejection-sampling target probs, ported
+    "srt/speculative/eagle_utils.py:_tree_accept": "543101243318beef",
 }
 
 logger = logging.getLogger(__name__)
@@ -306,26 +309,35 @@ def _tree_accept(
         if lean and _spec_switches.enabled("SGLANG_SPEC_CHUNKED_VERIFY_SAMPLING"):
             _log_chunked_verify_sampling_once()
             sampling_fn = partial(sampling_fn, chunked=True)
-        target_probs = sampling_softmax(
-            next_token_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_input.draft_token_num,
-        )  # (bs * num_draft_tokens, vocab_size)
-        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        target_probs = _apply_joint_top_k_top_p(
-            target_probs,
-            sampling_info,
-            verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
-        )
-        if sampling_info.facts.need_min_p:
-            target_probs = min_p_renorm_prob(
+        if use_rejection_sampling and _can_use_sparse_rejection_target_probs(
+            uno_target_max_top_k, sampling_info
+        ):
+            target_probs = _sparse_rejection_target_probs(
+                next_token_logits,
+                sampling_info,
+                verify_input.draft_token_num,
+            )  # (bs * num_draft_tokens, vocab_size)
+        else:
+            target_probs = sampling_softmax(
+                next_token_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_input.draft_token_num,
+            )  # (bs * num_draft_tokens, vocab_size)
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+            target_probs = _apply_joint_top_k_top_p(
                 target_probs,
-                torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ),
+                sampling_info,
+                verify_input.draft_token_num,
+                top_k_renorm_prob,
+                top_p_renorm_prob,
             )
+            if sampling_info.facts.need_min_p:
+                target_probs = min_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.min_ps, verify_input.draft_token_num, dim=0
+                    ),
+                )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
         if use_rejection_sampling:
             draft_probs = verify_input.draft_probs

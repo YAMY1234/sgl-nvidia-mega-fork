@@ -52,6 +52,85 @@ def test_verify_logits_gather_masks_vocab_padding(monkeypatch):
     assert torch.isneginf(logits[0, 3])
 
 
+def test_verify_logits_gather_hook_serves_the_out_argument(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+    from sglang.srt.layers import logits_processor
+    from sglang.srt.plugins import hook_registry
+
+    from sgl_nvidia_mega.muse_spark.sm107 import verify_logits_gather
+
+    hooks = []
+    monkeypatch.setattr(verify_logits_gather, "enabled", lambda: True)
+    monkeypatch.setattr(verify_logits_gather, "refused", lambda: None)
+    monkeypatch.setattr(verify_logits_gather.bed, "report", lambda *_, **__: None)
+    monkeypatch.setattr(
+        hook_registry.HookRegistry,
+        "register",
+        lambda target, hook, kind: hooks.append(hook),
+    )
+    assert verify_logits_gather.register()
+    tensors = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]])
+    processor = SimpleNamespace(
+        final_logit_softcapping=2.0,
+        vocab_size=4,
+        _mask_invalid_vocab_columns=lambda logits: logits,
+    )
+    monkeypatch.setattr(
+        logits_processor,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_group=SimpleNamespace(world_size=2)),
+    )
+    monkeypatch.setattr(verify_logits_gather, "_eligible", lambda *_: None)
+    monkeypatch.setattr(
+        verify_logits_gather, "gather_stacked", lambda *_: (tensors, "pull")
+    )
+    monkeypatch.setattr(
+        logits_processor,
+        "gathered_softcap_logits",
+        lambda gathered, softcap, output: output.copy_(gathered.reshape_as(output)),
+    )
+    shard, out = tensors[0], torch.zeros(1, 4)
+    # LogitsProcessor.materialize_deferred_logits passes ``out`` positionally
+    logits = hooks[0](
+        lambda *_: pytest.fail("expected the fused gather"), processor, shard, out
+    )
+    torch.testing.assert_close(logits, tensors.reshape(1, 4))
+
+    monkeypatch.setattr(
+        verify_logits_gather, "gather_stacked", lambda *_: (None, "no NVLink gather")
+    )
+    calls = []
+    hooks[0](lambda *args: calls.append(args), processor, shard, out)
+    assert calls == [(processor, shard, out)]
+
+
+def test_verify_topk_sample_gather_passes_out_to_the_stock_gather(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from sgl_nvidia_mega.muse_spark.components import verify_topk_sample
+
+    processor = SimpleNamespace(final_logit_softcapping=30.0, vocab_size=8)
+    shard = torch.zeros(4, 4, dtype=torch.float16)
+    out = torch.zeros(4, 8)
+    monkeypatch.setitem(
+        verify_topk_sample._state,
+        "tp_group",
+        lambda: SimpleNamespace(world_size=2, rank_in_group=0),
+    )
+    for pending in (None, (SimpleNamespace(), 2, 4)):
+        verify_topk_sample._tls.pending = pending
+        verify_topk_sample._tls.preload = None
+        calls = []
+        verify_topk_sample._h_gather(
+            lambda *args: calls.append(args), processor, shard, out
+        )
+        assert calls == [(processor, shard, out)], pending
+
+
 def test_rubin_set_lives_in_sm107():
     assert components.SM107 <= set(components.COMPONENTS)
     for name in components.SM107:

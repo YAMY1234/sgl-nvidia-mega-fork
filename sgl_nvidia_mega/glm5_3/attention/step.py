@@ -142,7 +142,10 @@ SGLANG_READS = {
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
     # XPU's FP8 upcast branch does not change the CUDA BF16 absorb served here.
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "4c84bff43d4aecb9",
+    # sgl-project/sglang#61216's fused q_a/kv_a norm needs q_lora_rank 1024 (GLM-5.3
+    # has 2048) and its fused RoPE/KV/Q-pad needs flashmla_sparse with a BF16 KV
+    # cache; #57019 changes the DCP q-replicate absorb. The spec refuses both.
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "300cf8c8213f274c",
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
         "8a3f638957ef5cd7",

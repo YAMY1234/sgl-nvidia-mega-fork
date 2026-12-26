@@ -84,7 +84,8 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xMoE.forward": "72a174aadac5ceae",
     "srt/models/muse_spark.py:MuseSpark1xMoE._forward_tp": "1c1aa0fe77681cd0",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "a9cc153fab814237",
+    # sgl-project/sglang#60271 drops _fuse_ag_norm_quant's unused argument
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "fc9c3f03d90a243e",
     "srt/models/muse_spark.py:MuseSpark1xMoE._reduce_and_unpool": (
         "84d2840940f3c49b",
         "8a39713dfb4fa56e",  # with the Hopper paths

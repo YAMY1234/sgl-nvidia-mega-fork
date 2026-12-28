@@ -169,21 +169,15 @@ SGLANG_MIRRORS = {
         # launch-context read inside the NPU-only branch; CUDA is unchanged
         "70970885594d0d0e",
     ),
-    # before and after sgl-project/sglang#43449, whose lines run only with
-    # --enable-return-aux-hidden-states, which turns speculative decoding off
+    # sgl-project/sglang#43449's lines run only with --enable-return-aux-hidden-states,
+    # which turns speculative decoding off
     "srt/layers/logits_processor.py:LogitsProcessor.forward": (
-        "825a8fa668abeec6",
-        "813b654dc0599824",
-        # sgl-project/sglang#47200: vocab-sharded target-verify logits (a target verify only; the draft
-        # steps take the gather as before)
-        "48c24aac22ca5303",
         # sgl-project/sglang#44349 and #51899: the beam-search trie head and input
         # candidate selectors (neither serves a draft step)
-        "f1604e7bcf4cd8fa",
         # sgl-project/sglang#56465: LM-head scratch reserved for input logprobs only
-        "e1252fa344af3720",
-        # Sharded logits layouts apply to target verify, not to this full-vocab draft.
-        "0e5c746c153dc91b",
+        # sgl-project/sglang#47200 and #55187: vocab-sharded logits are for a target
+        # verify only; the draft steps take the gather as before
+        "aafc0f92a25d4ba7"
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",

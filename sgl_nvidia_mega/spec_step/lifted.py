@@ -60,8 +60,9 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
     # sgl-project/sglang#48090: the sparse rejection-sampling target probs, ported;
-    # #51057: the top-p and top-k renorms as two calls, ported
-    "srt/speculative/eagle_utils.py:_tree_accept": "0a44e5270b87025b",
+    # #51057: the top-p and top-k renorms as two calls, ported;
+    # #60285: a warning when a device without rejection sampling verifies greedily, ported
+    "srt/speculative/eagle_utils.py:_tree_accept": "bd189c68ae2c602f",
 }
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,12 @@ def _tree_accept(
     target_predict = None
     accept_lens = None
     if greedy:
+        if not sampling_info.facts.all_greedy:
+            print_warning_once(
+                "Speculative verify falls back to the target argmax on this device: "
+                "temperature, top_p, top_k and min_p are ignored while speculative "
+                "decoding is on."
+            )
         target_predict = (
             sampling_argmax(next_token_logits)
             if sharded_predict is None

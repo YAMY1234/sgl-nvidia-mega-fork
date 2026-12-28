@@ -146,6 +146,8 @@ SGLANG_MIRRORS = {
         "c29d4961b4727ff4",
         # sgl-project/sglang#56465: the mm out-dtype test moved to a helper (same test)
         "4c0f2bea04efcc36",
+        # sgl-project/sglang#51706: the packed weight of a tied head, Intel AMX only
+        "d0f7f773b3049d06",
     ),
     # The fused boundary and mix additions require SM120; this executor serves SM10x.
     "srt/layers/hyperconnection.py:GatedResidual.mix": "45275b45c0b3af12",

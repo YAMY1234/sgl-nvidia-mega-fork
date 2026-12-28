@@ -304,3 +304,27 @@ def test_moe_tail_refuses_without_its_consumer_hook_target(
                 {"reason": f"no hook target {moe_tail.T_FORWARD_WITH_AG}"},
             )
         ]
+
+
+def test_boundary_replacements_take_every_argument_of_the_stock_call(monkeypatch):
+    """SGLang's decoder layer passes stream_ready to every boundary: fp8_prefill hands it to the stock kernel, and
+    unorm_boundary, which steps aside on an argument it does not know, knows it."""
+    import inspect
+
+    from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
+        FusedPostNormResidualPreNorm,
+    )
+
+    from sgl_nvidia_mega.muse_spark.sm107 import fp8_prefill, unorm_boundary
+
+    stock = FusedPostNormResidualPreNorm.forward_jit
+    assert unorm_boundary._ARG_NAMES == tuple(inspect.signature(stock).parameters)[1:]
+
+    boundary = fp8_prefill._wrap_boundary(
+        lambda *args, **kwargs: inspect.signature(stock).bind(*args, **kwargs).arguments
+    )
+    for engaged in (False, True):  # engaged, on a layer it has no kernel for
+        monkeypatch.setitem(fp8_prefill._state, "pass", engaged)
+        monkeypatch.setitem(fp8_prefill._state, "ctx", None)
+        assert boundary(None, "stream", "branch", stream_ready=True)["stream_ready"]
+        assert not boundary(None, "stream", "branch")["stream_ready"]

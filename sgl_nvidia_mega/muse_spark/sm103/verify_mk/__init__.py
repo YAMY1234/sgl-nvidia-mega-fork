@@ -72,6 +72,7 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": (
         "51e40503e316c464",
         "5988d557633cfd02",  # with the Hopper paths
+        "a8d7cd773088ebfe",  # sgl-project/sglang#57362: tells its boundary kernels when the stream may be read early
     ),
     "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.self_attn_input_norm": "a9a5fc977cd2bbee",
     # attention: QKV, the q / k norms, RoPE on the sliding-window layers, the FP8 KV store, attention, o_proj

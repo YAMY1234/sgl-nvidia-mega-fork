@@ -79,7 +79,11 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": "cadf467dd953b19d",
+    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": (
+        "cadf467dd953b19d",
+        # sgl-project/sglang#55497: a last-token prefill that only an NPU build turns on
+        "8ec0374530115c50",
+    ),
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward": "6473f673a1a0796b",
 }
 

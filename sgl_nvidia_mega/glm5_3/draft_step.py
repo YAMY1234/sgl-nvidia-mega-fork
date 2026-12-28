@@ -177,7 +177,10 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#56465: LM-head scratch reserved for input logprobs only
         # sgl-project/sglang#47200 and #55187: vocab-sharded logits are for a target
         # verify only; the draft steps take the gather as before
-        "aafc0f92a25d4ba7"
+        "aafc0f92a25d4ba7",
+        # sgl-project/sglang#42739: a draft keeps its vocab shard only under pure
+        # attention DP, which this step refuses
+        "8a30311df6791c0d",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",
@@ -191,6 +194,8 @@ SGLANG_MIRRORS = {
         "0c5265fb971185ee",
         # The draft falls back to the full logits processor when it needs a padding mask.
         "f2d00fa40e032f26",
+        # sgl-project/sglang#42739: the same pure attention DP draft shard
+        "92ab058cae5c35f3",
     ),
 }
 

@@ -35,7 +35,8 @@ SGLANG_READS = {
         "_sharded_tokens",
         "_chain_accept_applies",
         "_chain_accept",
-        "_apply_joint_top_k_top_p",
+        "_apply_top_p",
+        "_apply_top_k",
         "_verify_coins",
         "multi_cta_verify_sampling",
     ),
@@ -58,8 +59,9 @@ SGLANG_READS = {
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
     # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
-    # sgl-project/sglang#48090: the sparse rejection-sampling target probs, ported
-    "srt/speculative/eagle_utils.py:_tree_accept": "543101243318beef",
+    # sgl-project/sglang#48090: the sparse rejection-sampling target probs, ported;
+    # #51057: the top-p and top-k renorms as two calls, ported
+    "srt/speculative/eagle_utils.py:_tree_accept": "0a44e5270b87025b",
 }
 
 logger = logging.getLogger(__name__)
@@ -324,12 +326,18 @@ def _tree_accept(
                 rows_per_request=verify_input.draft_token_num,
             )  # (bs * num_draft_tokens, vocab_size)
             maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-            target_probs = _apply_joint_top_k_top_p(
+            # two steps, so the softmax is freed before the top-k renorm allocates
+            target_probs = _apply_top_p(
+                target_probs,
+                sampling_info,
+                verify_input.draft_token_num,
+                top_p_renorm_prob,
+            )
+            target_probs = _apply_top_k(
                 target_probs,
                 sampling_info,
                 verify_input.draft_token_num,
                 top_k_renorm_prob,
-                top_p_renorm_prob,
             )
             if sampling_info.facts.need_min_p:
                 target_probs = min_p_renorm_prob(

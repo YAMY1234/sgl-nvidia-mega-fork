@@ -419,6 +419,12 @@ def test_verify_step_commits_round_data(
             {"pp_size": 2},
             "pipeline parallelism owns multiple stages",
         ),
+        (
+            "cuda",
+            (3, 6),
+            {"lm_head_vp_size": 4},
+            "the LM head is vocab-parallel",
+        ),
     ],
 )
 @pytest.mark.parametrize("simulate", [False, True])
@@ -453,6 +459,7 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
     parallel = NS(
         attn_dp_enabled=setup.get("attn_dp_enabled", False),
         pp_size=setup.get("pp_size", 1),
+        lm_head_vp_size=setup.get("lm_head_vp_size", 1),
         tp_rank=0,
     )
     monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
@@ -524,7 +531,7 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
     monkeypatch.setattr(torch.cuda, "Stream", Mock())
     monkeypatch.setattr(torch.cuda, "Event", Mock())
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 3))
-    parallel = NS(attn_dp_enabled=False, pp_size=1, tp_rank=0)
+    parallel = NS(attn_dp_enabled=False, pp_size=1, lm_head_vp_size=1, tp_rank=0)
     monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
     monkeypatch.setattr(deferred_draft_kv, "get_parallel", lambda: parallel)
     monkeypatch.setattr(

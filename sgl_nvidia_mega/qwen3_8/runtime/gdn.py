@@ -61,6 +61,7 @@ SGLANG_READS = {
         "fused_qkvzba_split_reshape_cat_contiguous",
     ),
     "kernels/ops/attention/fla/layernorm_gated.py": (
+        "_layer_norm_fwd(return_stats)",
         "group_size",
         "norm_before_gate",
         "activation",
@@ -131,8 +132,9 @@ SGLANG_READS = {
 }
 
 # forward mirrors GatedDeltaNet.forward when BF16 pins are on
+# sgl-project/sglang#60278: the fused FP8 norm skips its unused statistics, ported
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "0cae57f7fa22209f",
+    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "e1e65daa1206e149",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
@@ -333,6 +335,7 @@ def forward(gdn, hidden_states, forward_batch):
             is_rms_norm=True,
             activation=gdn.norm.activation,
             quant_heads=nv,
+            return_stats=False,
         )
         return gdn.out_proj(fp8)[0]
 

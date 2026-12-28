@@ -110,8 +110,9 @@ SGLANG_MIRRORS = {
         # #51672 (attention sinks on trtllm and a Triton sink decode on
         # flashmla_sparse); the draft serves trtllm without sinks
         # sgl-project/sglang#61216 (flashmla_sparse small heads) and #60271 (an
-        # unused intel_xpu argument) leave the trtllm branch as is
-        "90b1d09eecfc9500"
+        # unused intel_xpu argument) leave the trtllm branch as is, and so does #54971
+        # (the intel_xpu branch only)
+        "c67d195f4072b103"
     ),
 }
 

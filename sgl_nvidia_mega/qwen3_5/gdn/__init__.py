@@ -56,7 +56,9 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "0cae57f7fa22209f",
+    # sgl-project/sglang#60278 skips the fused FP8 norm's unused statistics; the
+    # stock step here runs gdn.norm and out_proj
+    "srt/models/qwen3_5.py:Qwen3_5GatedDeltaNet.forward": "e1e65daa1206e149",
 }
 
 

@@ -108,8 +108,10 @@ SGLANG_MIRRORS = {
     "srt/models/muse_spark.py:MuseSpark1xModel.forward": "f8ae4db85bfeb3c6",
     # the verify graph's page tables, KV lengths and SWA write locations, as the kernel reads them
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._build_cuda_graph_metadata": "b540ff4de3925ba4",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": "df57f46f79bb9e7d",
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fill_page_table_device": "e6551636b235cb8c",
+    # sgl-project/sglang#32795 passes the DCP size and rank (defaults 1 and 0); SGLang
+    # refuses DCP with TRT-LLM MHA decode and speculative decoding, which this step runs.
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._apply_cuda_graph_metadata": "39390c918dd9e25e",
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._fill_page_table_device": "e94defe985a9f878",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_page_table": "2a2d3e0c63990341",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_layer_cache_loc": "9253a58925623e0c",
 }

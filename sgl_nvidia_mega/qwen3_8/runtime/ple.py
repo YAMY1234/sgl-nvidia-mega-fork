@@ -172,8 +172,9 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     "srt/models/qwen4_exp.py:_prepare_ple_batch": "e104072933fb9ca4",
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._add_ple_embedding": "5e9187867c87d802",
-    # Before and after sglang#43048, whose sequence-parallel branch config_reasons refuses
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "b630957161942c62",
+    # sglang#43048's sequence-parallel branch, which config_reasons refuses;
+    # sgl-project/sglang#50926 passes runs_sp the token count, unread with SP off
+    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "9b09b3cf7e9f6145",
     # sgl-project/sglang#46421: the padded conv runs in pieces under the int32 element
     # limit (rows and output columns independent, the same values) and frees the padded
     # batch first; this module's chunked conv replaces only that padded path

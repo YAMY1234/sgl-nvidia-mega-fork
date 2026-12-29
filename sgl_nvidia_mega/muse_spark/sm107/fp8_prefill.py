@@ -153,12 +153,8 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#57362: stream_ready, which the wrapper hands to the stock call
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "309f61b886ce54b3",
     # sgl-project/sglang#52182 retunes the launch on SM90 only.
-    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": (
-        "975cd488a7dc2b2a",
-        "2c23bbac7ad02b49",
-        "9faaa0590d447a05",
-        "1483fc633109f67f",  # sgl-project/sglang#57362: stream_ready, passed on to the kernel
-    ),
+    # sgl-project/sglang#57362: stream_ready, passed on to the kernel
+    "kernels/ops/layernorm/muse_spark_norm_residual_jit.py:fused_norm_residual": "1483fc633109f67f",
 }
 
 

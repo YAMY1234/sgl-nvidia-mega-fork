@@ -12,7 +12,7 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -147,7 +147,19 @@ def eagle(monkeypatch):
     return spec
 
 
-def test_step_hooks_run_on_the_eagle_worker(eagle, monkeypatch):
+@pytest.mark.parametrize(
+    "cuda, topk, sharded, rejection, rank, reason",
+    [
+        (False, 1, False, False, 0, "not a CUDA topk-1 draft"),
+        (True, 4, False, False, 0, "not a CUDA topk-1 draft"),
+        (True, 1, True, False, 0, "vocab-sharded draft"),
+        (True, 1, False, True, 0, "rejection sampling"),
+        (True, 1, False, True, 1, None),
+    ],
+)
+def test_step_hooks_run_on_the_eagle_worker(
+    eagle, monkeypatch, cuda, topk, sharded, rejection, rank, reason
+):
     from sgl_nvidia_mega.spec_step import hooks, switches
 
     runner = Mock()
@@ -174,11 +186,28 @@ def test_step_hooks_run_on_the_eagle_worker(eagle, monkeypatch):
     )
     runner.EagleStepCudaGraphRunner.assert_called_once_with(worker)
 
-    eagle.eagle_draft_extend._is_cuda = False
+    parallel = SimpleNamespace(tp_rank=rank)
+    context = SimpleNamespace(get_parallel=lambda: parallel)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context)
+    worker.topk = topk
+    worker.vocab_shard_draft = sharded
+    draft = eagle.eagle_draft_extend
+    draft._is_cuda = cuda
+    spec = SimpleNamespace(speculative_use_rejection_sampling=rejection)
+    draft.get_spec = lambda: spec
+    draft.logger = Mock()
     original = Mock()
     extend = registered[f"{cls}._draft_extend_for_decode"]
-    extend(original, worker, "batch", "result", iteration_ids="plan")
-    original.assert_called_once_with(worker, "batch", "result", iteration_ids="plan")
+    for _ in range(2):
+        extend(original, worker, "batch", "result", iteration_ids="plan")
+    expected = call(worker, "batch", "result", iteration_ids="plan")
+    assert original.call_args_list == [expected, expected]
+    if reason is None:
+        draft.logger.info.assert_not_called()
+    else:
+        draft.logger.info.assert_called_once_with(
+            f"SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL declined: {reason}"
+        )
 
 
 def test_eagle_worker_uses_the_lean_prepare_only_during_extend(eagle, monkeypatch):

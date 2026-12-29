@@ -23,7 +23,7 @@ from sgl_nvidia_mega.spec_step.ops import draft_extend_tail
 SGLANG_READS = {
     "srt/layers/dp_attention.py": ("is_dp_attention_enabled",),
     "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy", "need_min_p"),
-    "srt/runtime_context.py": ("get_parallel", "get_spec"),
+    "srt/runtime_context.py": ("get_parallel", "get_spec", "tp_rank"),
     "srt/arg_groups/fields/spec.py": (
         "speculative_use_rejection_sampling",
         "speculative_use_block_verification",
@@ -591,8 +591,12 @@ _draft_tail_logged = set()
 
 
 def _log_draft_tail_once(message: str) -> None:
-    if message not in _draft_tail_logged:
-        _draft_tail_logged.add(message)
+    if message in _draft_tail_logged:
+        return
+    _draft_tail_logged.add(message)
+    from sglang.srt.runtime_context import get_parallel
+
+    if get_parallel().tp_rank == 0:
         logger.info(message)
 
 
@@ -632,12 +636,15 @@ def _draft_extend_for_decode(
     *,
     iteration_ids: Optional[IterationIds] = None,
 ):
-    if (
-        not _is_cuda
-        or self.topk != 1
-        or self.vocab_shard_draft
-        or get_spec().speculative_use_rejection_sampling
-    ):
+    reason = None
+    if not _is_cuda or self.topk != 1:
+        reason = "not a CUDA topk-1 draft"
+    elif self.vocab_shard_draft:
+        reason = "vocab-sharded draft"
+    elif get_spec().speculative_use_rejection_sampling:
+        reason = "rejection sampling"
+    if reason is not None:
+        _log_draft_tail_once(f"SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL declined: {reason}")
         return original(self, batch, batch_result, iteration_ids=iteration_ids)
 
     self.draft_runtime.note_draft_extend()

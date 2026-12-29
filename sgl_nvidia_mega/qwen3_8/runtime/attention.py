@@ -151,11 +151,8 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "de758a07504fd592",
     # The new fused prepare dispatch is AITER-only; the CUDA branch is unchanged.
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": (
-        "827bf81a1921f3fb",
-        # sgl-project/sglang#55497: returns the QKV its NPU-only MTP prefill prepared
-        "97de6dbfb19aa48d",
-    ),
+    # sgl-project/sglang#55497 reuses QKV prepared by NPU-only MTP prefill.
+    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer._prepare_qkv_gate": "97de6dbfb19aa48d",
     # AITER now unwraps fused-AR tuples. CUDA still receives a tensor whose
     # row count equals q_out.shape[0].
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "83a650ab04886f81",

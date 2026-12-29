@@ -69,11 +69,8 @@ SGLANG_MIRRORS = {
     # A digest marked "with the Hopper paths" is SGLang's code with its Hopper-only branches added
     # (SGLANG_MUSE_SPARK_HOPPER_KERNELS on sm_90); the code GB300 runs is the same in both.
     # the decoder layer: norms, the attention and MoE calls, the residual connections, the boundary to the next layer
-    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": (
-        "51e40503e316c464",
-        "5988d557633cfd02",  # with the Hopper paths
-        "a8d7cd773088ebfe",  # sgl-project/sglang#57362: tells its boundary kernels when the stream may be read early
-    ),
+    # sgl-project/sglang#57362 tells SGLang's own boundary kernels when the stream may be read early
+    "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.forward": "a8d7cd773088ebfe",
     "srt/models/muse_spark.py:MuseSpark1xDecoderLayer.self_attn_input_norm": "a9a5fc977cd2bbee",
     # attention: QKV, the q / k norms, RoPE on the sliding-window layers, the FP8 KV store, attention, o_proj
     "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "93decb74e77ceb62",

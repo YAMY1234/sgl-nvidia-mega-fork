@@ -77,7 +77,19 @@ SGLANG_READS = {
         "get_tp_group",
         "graph_capture",
     ),
-    "srt/environ.py": ("envs",),
+    "srt/environ.py": (
+        "envs",
+        "SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH",
+        "SGLANG_ENABLE_CUDA_GRAPH_DEDUP",
+        "SGLANG_ENABLE_METADATA_GLUE_GRAPH",
+        "SGLANG_ENABLE_GRAPH_POOL_BORROW",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM",
+        "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION",
+        "SGLANG_MEMORY_SAVER_CUDA_GRAPH",
+        "SGLANG_ENABLE_NAN_LOGITS_CHECK",
+        "SGLANG_ENABLE_ASYNC_ASSERT",
+        "SGLANG_SANITIZE_NAN_LOGITS",
+    ),
     "srt/layers/attention/base_attn_backend.py": ("SharedReadEnds",),
     "srt/model_executor/forward_batch_info.py": ("ForwardMode",),
     "srt/model_executor/runner_backend/full_cuda_graph_backend.py": (
@@ -95,18 +107,92 @@ SGLANG_READS = {
     ),
     "srt/utils/device.py": ("is_cuda",),
     "srt/sampling/sampling_batch_info.py": (
+        "grammars",
+        "vocab_size",
+        "facts",
+        "custom_logit_processor",
+        "all_greedy",
+        "need_top_k",
+        "need_top_p",
+        "need_min_p",
         "penalties",
         "logit_bias",
         "watermark",
         "sampling_mask_batch_indices",
     ),
-    "srt/managers/schedule_batch.py": ("ScheduleBatch",),
-    "srt/managers/utils.py": ("GenerationBatchResult",),
+    "srt/managers/schedule_batch.py": ("ScheduleBatch", "hicache_consumer_index"),
+    "srt/managers/utils.py": (
+        "GenerationBatchResult",
+        "next_token_ids",
+        "accept_lens",
+        "copy_done",
+        "logits_output",
+        "next_draft_input",
+        "extra_keep_alive_refs",
+        "new_seq_lens",
+    ),
+    "srt/speculative/spec_info.py": ("is_verify_input(self)",),
+    "srt/speculative/eagle_info.py": (
+        "capture_hidden_mode",
+        "future_dsa_topk_indices_available",
+        "cuda_graph_compatible",
+    ),
     "srt/server_args.py": ("ServerArgs",),
-    "srt/speculative/eagle_worker_v2.py": ("EAGLEWorkerV2",),
+    "srt/speculative/eagle_worker_v2.py": (
+        "EAGLEWorkerV2",
+        "draft_runner",
+        "cuda_graph_runner",
+        "cuda_graph_runner_for_draft_extend",
+        "draft_attn_backend",
+        "draft_extend_attn_backend",
+        "device",
+        "plan_stream",
+        "speculative_num_steps",
+        "forward_batch_generation(self, batch, on_publish, pp_proxy_tensors)",
+    ),
+    "srt/speculative/base_spec_worker.py": (
+        "target_worker",
+        "_wait_for_fused_hicache_load(self, batch)",
+    ),
+    "srt/managers/tp_worker.py": ("model_runner", "sampling_barrier"),
+    "srt/model_executor/model_runner.py": (
+        "decode_cuda_graph_runner",
+        "attn_backend",
+        "device_timer",
+        "canary_manager",
+        "msprobe_debugger",
+        "shared_read_done_event",
+        "forward_pass_id",
+    ),
+    "srt/speculative/eagle_draft_cuda_graph_runner.py": ("backend",),
+    "srt/speculative/eagle_draft_extend_cuda_graph_runner.py": ("backend",),
     "srt/layers/attention/dsa_backend.py": (
         "DeepseekSparseAttnBackend",
         "DeepseekSparseAttnMultiStepBackend",
+    ),
+    "srt/arg_groups/fields/*.py": (
+        "speculative_algorithm",
+        "enable_multi_layer_eagle",
+        "speculative_eagle_topk",
+        "speculative_use_rejection_sampling",
+        "speculative_use_block_verification",
+        "speculative_adaptive",
+        "pp_size",
+        "enable_two_batch_overlap",
+        "enable_single_batch_overlap",
+        "enable_lora",
+        "lora_paths",
+        "disaggregation_mode",
+        "enable_hisparse",
+        "enable_memory_saver",
+        "debug_cuda_graph",
+        "disable_cuda_graph",
+        "expert_distribution_recorder_mode",
+        "enable_eplb",
+        "enable_return_routed_experts",
+        "enable_return_indexer_topk",
+        "kv_canary",
+        "elastic_ep_backend",
     ),
     "srt/arg_groups/overrides.py": (
         "resolved_view",
@@ -115,7 +201,12 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/cuda_utils.py": (
         "checkCudaErrors",
     ),
-    "srt/speculative/spec_utils.py": ("sample_simulated_acc_len",),
+    "srt/speculative/spec_utils.py": (
+        "SIMULATE_ACC_LEN",
+        "SIMULATE_ACC_METHOD",
+        "SIMULATE_ACC_TOKEN_MODE",
+        "sample_simulated_acc_len(simulate_acc_len, simulate_acc_method, max_len, generator)",
+    ),
     "srt/sampling/grammar_mask.py": ("_generate_token_bitmask",),
     "kernels/ops/memory/small_copy.py": ("try_small_copy",),
 }
@@ -239,7 +330,6 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
     unsupported_features = (
         ("enable_two_batch_overlap", cfg.enable_two_batch_overlap),
         ("enable_single_batch_overlap", cfg.enable_single_batch_overlap),
-        ("enable_pdmux", cfg.enable_pdmux),
         ("enable_lora", cfg.enable_lora or cfg.lora_paths),
         ("disaggregation_mode", cfg.disaggregation_mode != "null"),
         ("enable_hisparse", cfg.enable_hisparse),
@@ -463,9 +553,9 @@ class _GrammarStep:
         }
 
     def tree_from_device(
-        self, original, cls, retrieve_next_token, retrieve_next_sibling, draft_token
+        self, original, cls, retrieve_next_token, retrieve_next_sibling, draft_tokens
     ):
-        tensors = (retrieve_next_token, retrieve_next_sibling, draft_token)
+        tensors = (retrieve_next_token, retrieve_next_sibling, draft_tokens)
         # Runner-owned pinned buffers, refilled by every replay.
         self.host_tree = tuple(
             torch.empty(t.shape, dtype=t.dtype, pin_memory=True) for t in tensors
@@ -506,7 +596,6 @@ class _GrammarStep:
             batch.sampling_info.vocab_size,
         )
         self.mask.copy_(vocab_mask, non_blocking=True)
-        batch.sampling_info.grammar_mask = None
         return self.mask
 
 
@@ -535,7 +624,7 @@ class _StepGraph:
     # Simulated acceptance: device length read by the graph and the arguments
     # of the host draw.
     sim_accept_len: Optional[torch.Tensor] = None
-    sim_draw_args: Optional[Tuple[float, str, int]] = None
+    sim_draw_args: tuple[float, str, int, torch.Generator | None] | None = None
     grammar: Optional[_GrammarStep] = None
     num_replays: int = 0
     memory_bytes: int = 0
@@ -546,13 +635,12 @@ class EagleStepCudaGraphRunner:
 
     def __init__(self, worker: EAGLEWorkerV2):
         self.worker = worker
-        draft_worker = worker.draft_worker
         self.target_model_runner = worker.target_worker.model_runner
-        self.draft_model_runner = draft_worker.draft_runner
+        self.draft_model_runner = worker.draft_runner
         self.stage_runners = (
-            draft_worker.cuda_graph_runner,
+            worker.cuda_graph_runner,
             self.target_model_runner.decode_cuda_graph_runner,
-            draft_worker.cuda_graph_runner_for_draft_extend,
+            worker.cuda_graph_runner_for_draft_extend,
         )
         self.device = worker.device
 
@@ -616,9 +704,8 @@ class EagleStepCudaGraphRunner:
         self.disabled_reason: Optional[str] = None
 
     def _draft_extend_backend(self):
-        draft_worker = self.worker.draft_worker
         return (
-            draft_worker.draft_extend_attn_backend
+            self.worker.draft_extend_attn_backend
             or self.draft_model_runner.attn_backend
         )
 
@@ -632,9 +719,8 @@ class EagleStepCudaGraphRunner:
                 return f"the {name} CUDA graph backend is not the full backend"
             if not backend.keep_raw_graph:
                 return f"the {name} CUDA graphs do not keep their raw graphs"
-        draft_worker = self.worker.draft_worker
         backends = (
-            (draft_worker.draft_attn_backend, ForwardMode.DECODE),
+            (self.worker.draft_attn_backend, ForwardMode.DECODE),
             (self.target_model_runner.attn_backend, ForwardMode.TARGET_VERIFY),
             (self._draft_extend_backend(), ForwardMode.DRAFT_EXTEND_V2),
         )
@@ -695,7 +781,7 @@ class EagleStepCudaGraphRunner:
         ):
             return "multimodal inputs"
         sampling_info = batch.sampling_info
-        if sampling_info.has_custom_logit_processor:
+        if sampling_info.facts.custom_logit_processor:
             return "custom logit processor"
         if sampling_info.penalties is not None:
             return "penalties"
@@ -705,7 +791,7 @@ class EagleStepCudaGraphRunner:
             return "watermark"
         if sampling_info.sampling_mask_batch_indices is not None:
             return "sampling masks requested"
-        if not sampling_info.is_all_greedy and not self._sampled_broadcast_ok:
+        if not sampling_info.facts.all_greedy and not self._sampled_broadcast_ok:
             return "sampled verify without a capturable TP broadcast"
         for name, value in vars(batch).items():
             if (
@@ -721,10 +807,10 @@ class EagleStepCudaGraphRunner:
         spec_info = batch.spec_info
         return (
             batch.seq_lens.shape[0],
-            sampling_info.is_all_greedy,
-            sampling_info.need_top_k_sampling,
-            sampling_info.need_top_p_sampling,
-            sampling_info.need_min_p_sampling,
+            sampling_info.facts.all_greedy,
+            sampling_info.facts.need_top_k,
+            sampling_info.facts.need_top_p,
+            sampling_info.facts.need_min_p,
             spec_info.capture_hidden_mode,
             spec_info.future_dsa_topk_indices_available,
             spec_info.cuda_graph_compatible,
@@ -919,7 +1005,7 @@ class EagleStepCudaGraphRunner:
             "Speculative step CUDA graph captured: batch size %d, %s, %s, "
             "%d static inputs, %d graph segment(s), %.1f ms, %.1f MB (%d keys).",
             batch.seq_lens.shape[0],
-            "greedy" if batch.sampling_info.is_all_greedy else "sampled",
+            "greedy" if batch.sampling_info.facts.all_greedy else "sampled",
             "constrained" if batch.has_grammar else "unconstrained",
             len(step.static_inputs),
             len(step.graph._segments),
@@ -932,6 +1018,8 @@ class EagleStepCudaGraphRunner:
 
     def _capture_batch(self, batch, step_tensors):
         capture_batch = copy.copy(batch)
+        # The live batch chooses the HiCache event at replay, outside capture.
+        capture_batch.hicache_consumer_index = -1
         capture_batch.spec_info = copy.copy(batch.spec_info)
         capture_batch.sampling_info = copy.copy(batch.sampling_info)
         for name in _BATCH_STEP_OUTPUTS:
@@ -962,7 +1050,7 @@ class EagleStepCudaGraphRunner:
         # Simulated acceptance (benchmarking): whenever the step applies it, the
         # length comes from this device scalar, drawn on the host per replay.
         sim_accept_len = torch.ones(1, dtype=torch.int32, device=self.device)
-        draw_args: List[Tuple[float, str, int]] = []
+        draw_args: list[tuple[float, str, int, torch.Generator | None]] = []
         overrides = {
             "spec_simulated_accept_index": self._simulated_accept_override(
                 sim_accept_len, draw_args
@@ -1060,9 +1148,12 @@ class EagleStepCudaGraphRunner:
             simulate_acc_len: float = spec_utils.SIMULATE_ACC_LEN,
             simulate_acc_method: str = spec_utils.SIMULATE_ACC_METHOD,
             simulate_acc_token_mode: str = spec_utils.SIMULATE_ACC_TOKEN_MODE,
+            generator=None,
         ):
             assert simulate_acc_len > 0.0
-            draw_args.append((simulate_acc_len, simulate_acc_method, spec_steps + 1))
+            draw_args.append(
+                (simulate_acc_len, simulate_acc_method, spec_steps + 1, generator)
+            )
             return simulated_accept_index_from_device_length(
                 accept_index,
                 predict,
@@ -1100,6 +1191,7 @@ class EagleStepCudaGraphRunner:
     def _replay(
         self, step: _StepGraph, batch, on_publish, grammar_barrier
     ) -> GenerationBatchResult:
+        self.worker._wait_for_fused_hicache_load(batch)
         holders = _holders(batch)
         path = _copy_step_inputs(
             step.static_inputs,

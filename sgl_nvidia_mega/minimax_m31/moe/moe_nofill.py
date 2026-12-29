@@ -678,6 +678,7 @@ def routed_fp4(
         activation_type=activation_type,
         tune_max_num_tokens=fit.next_power_of_2(hs_fp4.shape[0]),
         enable_pdl=fit.trtllm_moe_enable_pdl(hs_fp4.shape[0]),
+        workspace_buffer=None,
         output=output,
     )
     result = fit._make_deferred_finalize_output(

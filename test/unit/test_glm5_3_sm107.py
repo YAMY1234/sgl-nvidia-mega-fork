@@ -481,6 +481,33 @@ def test_the_chain_tree_reference_gives_the_expected_values():
 @pytest.mark.skipif(
     torch is None or not torch.cuda.is_available(), reason="needs a GPU with CuTe DSL"
 )
+def test_post_verify_device_length_matches_host_without_sync():
+    pytest.importorskip("cutlass")
+    from sgl_nvidia_mega.glm5_3.sm107 import ops
+
+    _, ins, outs = _pv_case(random.Random(4), "cuda")
+    staged = torch.ones(1, dtype=torch.int64, device="cuda")
+    previous = torch.cuda.get_sync_debug_mode()
+    for dtype in (torch.int32, torch.int64):
+        args = (*ins[:3], ins[3].to(dtype), ins[4])
+        expected, actual = outs(), outs()
+        # Compile before checking the steady-state launch for a host scalar read.
+        ops.post_verify(*args, staged, *actual)
+        for length in range(1, 9):
+            ops.post_verify(*args, length, *expected)
+            staged.fill_(length)
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                ops.post_verify(*args, staged, *actual)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+            for got, want in zip(actual, expected):
+                assert torch.equal(got, want), (dtype, length)
+
+
+@pytest.mark.skipif(
+    torch is None or not torch.cuda.is_available(), reason="needs a GPU with CuTe DSL"
+)
 def test_the_cute_dsl_ops_are_bitwise_equal_to_the_references():
     pytest.importorskip("cutlass")
     from sgl_nvidia_mega.glm5_3.sm107 import ops

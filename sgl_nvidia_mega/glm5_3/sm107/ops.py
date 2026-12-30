@@ -43,6 +43,9 @@ class FillStepAll:
 
 
 class PostVerify:
+    def __init__(self, device_length=False):
+        self.device_length = device_length
+
     @cute.jit
     def __call__(
         self,
@@ -107,8 +110,10 @@ class PostVerify:
                 v = c.Int32(acc[i])
                 p.append(v if v > 0 else c.Int32(0))
                 m.append(c.Int32(am[i]))
-            sim = sim_l > 0
-            n = c.Int32(sim_l) if sim else c.Int32(na[0])
+            # Both specializations consume the same int32 length in [0, 8].
+            length = c.Int32(sim_l[0]) if c.const_expr(self.device_length) else sim_l
+            sim = length > 0
+            n = c.Int32(length) if sim else c.Int32(na[0])
             for i in c.range_constexpr(7):
                 p[i] = c.Int32(cand[i + 1]) if sim & (i < n - 1) else p[i]
             for i in c.range_constexpr(8):
@@ -196,17 +201,18 @@ def _compiled(name, dtype=None):
                 fake(i32, (1,)),
             ),
         )
-    elif name == "post_verify":
+    elif name in ("post_verify", "post_verify_device"):
+        device_length = name == "post_verify_device"
         v8, v1, m8 = fake(i32, (8,)), fake(i32, (1,)), fake(i32, (1, 8), (8, 1))
         fn, args = (
-            PostVerify(),
+            PostVerify(device_length),
             (
                 v8,
                 v1,
                 v8,
                 fake(dtype, (None,)),
                 fake(i64, (1,)),
-                c.Int32(0),
+                fake(i64, (1,)) if device_length else c.Int32(0),
                 v8,
                 m8,
                 v1,
@@ -265,13 +271,19 @@ def post_verify(
     s0_na,
     sel,
 ):
-    _compiled("post_verify", cand.dtype)(
+    device_length = isinstance(sim_l, torch.Tensor)
+    name = "post_verify_device" if device_length else "post_verify"
+    if device_length:
+        # The producer and TVM FFI use the current CUDA stream. Retain the
+        # storage for side-stream allocations through this asynchronous launch.
+        sim_l.record_stream(torch.cuda.current_stream(sim_l.device))
+    _compiled(name, cand.dtype)(
         acc,
         na,
         am,
         cand,
         seq_lens,
-        int(sim_l),
+        sim_l if device_length else int(sim_l),
         predict,
         ai,
         al,
@@ -312,23 +324,24 @@ def warm_up(device):
     fill_step_all(r2t, z64[:1], z64, torch.zeros((4,), **i32), torch.zeros((1,), **i32))
     draft_pages(r2t, z64[:1], z64[:1], torch.zeros((4,), **i32))
     for dt in (torch.int32, torch.int64):
-        post_verify(
-            torch.ones((8,), **i32),
-            torch.ones((1,), **i32),
-            z32,
-            torch.zeros((8,), dtype=dt, device=device),
-            z64[:1],
-            0,
-            torch.empty((8,), **i32),
-            torch.empty((1, 8), **i32),
-            torch.empty((1,), **i32),
-            torch.empty((1,), **i64),
-            torch.empty((1, 8), **i32),
-            torch.empty((1,), **i32),
-            torch.empty((8,), **i32),
-            torch.empty((1,), **i32),
-            torch.empty((1,), **i64),
-        )
+        for sim_l in (0, z64[:1]):
+            post_verify(
+                torch.ones((8,), **i32),
+                torch.ones((1,), **i32),
+                z32,
+                torch.zeros((8,), dtype=dt, device=device),
+                z64[:1],
+                sim_l,
+                torch.empty((8,), **i32),
+                torch.empty((1, 8), **i32),
+                torch.empty((1,), **i32),
+                torch.empty((1,), **i64),
+                torch.empty((1, 8), **i32),
+                torch.empty((1,), **i32),
+                torch.empty((8,), **i32),
+                torch.empty((1,), **i32),
+                torch.empty((1,), **i64),
+            )
         chain_tree(
             torch.zeros((1,), dtype=dt, device=device),
             torch.zeros((7,), **i64),

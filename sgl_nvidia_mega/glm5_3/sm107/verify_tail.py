@@ -172,7 +172,19 @@ class VerifyTail:
                     raise RuntimeError(
                         "glm5_3.sm107: an injected simulated acceptance inside a graph is not covered"
                     )
-                L = int(simulated.reshape(-1)[0])
+                # The stock eager draw is already staged as one CUDA int64.
+                # Keep the existing scalar ABI for other providers and layouts.
+                if (
+                    isinstance(simulated, torch.Tensor)
+                    and simulated.is_cuda
+                    and simulated.device == dev
+                    and simulated.dtype == torch.int64
+                    and simulated.shape == (1,)
+                    and simulated.stride() == (1,)
+                ):
+                    L = simulated
+                else:
+                    L = int(simulated.reshape(-1)[0])
             elif rng is not None:
                 L = su.sample_simulated_acc_len(
                     su.SIMULATE_ACC_LEN,

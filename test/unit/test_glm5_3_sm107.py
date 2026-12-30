@@ -210,6 +210,36 @@ def test_step_hooks_run_on_the_eagle_worker(
         )
 
 
+def test_step_graph_captures_on_copies_of_the_step_inputs(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+
+    from sgl_nvidia_mega.spec_step import runner
+
+    monkeypatch.setattr(runner, "_is_device_tensor", torch.is_tensor)
+    info = SamplingBatchInfo.greedy(2, vocab_size=100, device="cpu")
+    draft = SimpleNamespace(bonus_tokens=torch.ones(2), positions=torch.ones(2))
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor([5, 7]), spec_info=draft, sampling_info=info
+    )
+    tensors = runner._step_tensors(batch)
+    assert [(holder, name) for holder, name, _ in tensors] == [
+        ("batch", "seq_lens"),
+        ("spec_info", "bonus_tokens"),
+        *(("sampling_info", n) for n in ("min_ps", "temperatures", "top_ks", "top_ps")),
+    ]
+    capture, names, copies = runner.EagleStepCudaGraphRunner._capture_batch(
+        None, batch, tensors
+    )
+    live, held = runner._holders(batch), runner._holders(capture)
+    for (holder, name), static in zip(names, copies, strict=True):
+        assert getattr(held[holder], name) is static
+        assert getattr(live[holder], name) is not static
+        assert torch.equal(getattr(live[holder], name), static)
+    assert capture.spec_info.positions is None and draft.positions is not None
+    assert capture.sampling_info.facts is info.facts
+
+
 def test_eagle_worker_uses_the_lean_prepare_only_during_extend(eagle, monkeypatch):
     import torch
 

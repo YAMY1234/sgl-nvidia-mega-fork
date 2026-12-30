@@ -43,6 +43,7 @@ import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import msgspec
 import torch
 from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
@@ -463,11 +464,11 @@ def _step_tensors(batch: ScheduleBatch) -> List[Tuple[str, str, torch.Tensor]]:
         tensor = getattr(batch, name, None)
         if _is_device_tensor(tensor):
             tensors.append(("batch", name, tensor))
-    for holder, obj, outputs in (
-        ("spec_info", batch.spec_info, _DRAFT_INPUT_STEP_OUTPUTS),
-        ("sampling_info", batch.sampling_info, ()),
+    for holder, fields, outputs in (
+        ("spec_info", vars(batch.spec_info), _DRAFT_INPUT_STEP_OUTPUTS),
+        ("sampling_info", msgspec.structs.asdict(batch.sampling_info), ()),
     ):
-        for name, value in sorted(vars(obj).items()):
+        for name, value in sorted(fields.items()):
             if name not in outputs and _is_device_tensor(value):
                 tensors.append((holder, name, value))
     return tensors
@@ -1021,19 +1022,25 @@ class EagleStepCudaGraphRunner:
         # The live batch chooses the HiCache event at replay, outside capture.
         capture_batch.hicache_consumer_index = -1
         capture_batch.spec_info = copy.copy(batch.spec_info)
-        capture_batch.sampling_info = copy.copy(batch.sampling_info)
         for name in _BATCH_STEP_OUTPUTS:
             setattr(capture_batch, name, None)
         for name in _DRAFT_INPUT_STEP_OUTPUTS:
             if hasattr(capture_batch.spec_info, name):
                 setattr(capture_batch.spec_info, name, None)
         holders = _holders(capture_batch)
-        names, static_copies = [], []
+        names, static_copies, sampling_copies = [], [], {}
         for holder, name, tensor in step_tensors:
             static = tensor.clone()
-            setattr(holders[holder], name, static)
+            if holder == "sampling_info":
+                sampling_copies[name] = static
+            else:
+                setattr(holders[holder], name, static)
             names.append((holder, name))
             static_copies.append(static)
+        # SamplingBatchInfo is frozen.
+        capture_batch.sampling_info = msgspec.structs.replace(
+            batch.sampling_info, **sampling_copies
+        )
         return capture_batch, names, static_copies
 
     def _capture(self, batch, step_tensors, output_layout) -> _StepGraph:

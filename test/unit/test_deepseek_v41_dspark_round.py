@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 import torch
 
@@ -211,20 +212,24 @@ def test_verify_step_commits_round_data(
     batch.reqs = [object(), object()]
     batch.forward_iter, batch.spec_verify_tier_num_tokens = 1, 0
     batch.hisparse_coordinator = None
-    batch.sampling_info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
+    info = SamplingBatchInfo.greedy(bs, vocab_size=100, device="cpu")
     if path == "region" or simulated_greedy:
-        batch.sampling_info.facts = SamplingFacts()
-        batch.sampling_info.temperatures.fill_(0.7)
+        info = msgspec.structs.replace(info, facts=SamplingFacts())
+        info.temperatures.fill_(0.7)
     if first_row_only:
-        batch.sampling_info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, custom_logit_processor=True
+        info = msgspec.structs.replace(
+            info,
+            facts=SamplingFacts(
+                all_greedy=True, any_greedy=True, custom_logit_processor=True
+            ),
+            custom_params=[{}, None],
+            custom_logit_processors=[
+                ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
+            ],
         )
-        batch.sampling_info.custom_params = [{}, None]
-        batch.sampling_info.custom_logit_processors = [
-            ProcessorRows(FirstRowProcessor(), [0], torch.tensor([0]))
-        ]
     if "facts" in asks:
-        batch.sampling_info.facts = asks["facts"]
+        info = msgspec.structs.replace(info, facts=asks["facts"])
+    batch.sampling_info = info
     batch.return_logprob = asks.get("return_logprob", False)
     logprobs = Mock()
     monkeypatch.setattr(BlockAccept, "compute_logprobs", logprobs)

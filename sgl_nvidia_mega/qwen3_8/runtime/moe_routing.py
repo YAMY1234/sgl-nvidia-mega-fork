@@ -146,10 +146,9 @@ SGLANG_MIRRORS = {
     # The top-k > 8 workaround and sglang#62552's shared workspace are gated on
     # non-deferred finalize; this path defers it.
     "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": "11ff0190f679f7ba",
-    "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": (
-        "1dc4978c61c40ba6",
-        "42c4bf5a25d06447",
-    ),
+    # sgl-project/sglang#60094's branch runs only on the batch-invariant MoE runner;
+    # layer_reasons requires FlashInfer TRT-LLM.
+    "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": "768fb42f562341c8",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
